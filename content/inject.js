@@ -131,11 +131,11 @@
     let pageUrl = '';
     try {
       const candidate = new URL(raw.pageUrl || '', location.origin);
-      if (site === 'xhs' && Core.siteFromUrl(candidate.href) === 'xhs' && Core.extractContentId(candidate.href, 'xhs') === String(raw.id || '')) {
+      if (['xhs', 'tiktok'].includes(site) && Core.siteFromUrl(candidate.href) === site && Core.extractContentId(candidate.href, site) === String(raw.id || '')) {
         pageUrl = candidate.href;
       }
     } catch (_) {}
-    const deferredProfileItem = site === 'xhs' && /^xhs:user:/.test(scope) && !!pageUrl;
+    const deferredProfileItem = /^(?:xhs|tiktok):user:/.test(scope) && !!pageUrl;
     if (!videos.length && !images.length && !deferredProfileItem) return null;
     const audios = (raw.audios || []).filter(a => a && Core.isAllowedMediaUrl(a.url, site)).slice(0, 3);
     const xhsProfile = deferredProfileItem && scope.match(/^xhs:user:([^:]+)$/);
@@ -250,6 +250,8 @@
   }
 
   function queuePublish() {
+    // TikTok is a one-shot scripting request. Never leave timers or page listeners behind.
+    if (site === 'tiktok') return;
     clearTimeout(publishTimer);
     publishTimer = setTimeout(publish, 80);
   }
@@ -267,7 +269,10 @@
       ver: Core.VERSION,
       stats: { api: stats.api, videos: stats.videos, cached: catalog.size, errors: stats.errors, lastUrls: stats.lastUrls.slice() }
     };
-    try { window.postMessage(payload, location.origin); } catch (_) {}
+    if (site !== 'tiktok') {
+      try { window.postMessage(payload, location.origin); } catch (_) {}
+    }
+    return payload;
   }
 
   function noteUrl(raw) {
@@ -520,25 +525,68 @@
   function collectTikTok(root) {
     const out = [];
     const ids = new Set();
-    const seen = new Set();
-    let nodes = 0;
-    (function walk(value, depth) {
-      if (!value || typeof value !== 'object' || depth > 16 || nodes++ > 14000 || seen.has(value)) return;
-      seen.add(value);
-      if (!Array.isArray(value)) {
-        const item = tiktokItem(value);
+    const add = value => {
+      for (const raw of (Array.isArray(value) ? value.slice(0, 200) : [value])) {
+        const item = tiktokItem(raw);
         if (item && !ids.has(item.id)) { ids.add(item.id); out.push(item); }
       }
-      if (Array.isArray(value)) {
-        for (const child of value) walk(child, depth + 1);
-      } else {
-        for (const key of Object.keys(value)) {
-          if (/^(?:extra|statusCode|status_code|statusMsg|status_msg)$/i.test(key)) continue;
-          walk(value[key], depth + 1);
+    };
+    const read = value => {
+      if (!value || typeof value !== 'object') return;
+      add(value);
+      add(value.itemStruct);
+      add(value.itemInfo && value.itemInfo.itemStruct);
+      add(value.itemList || value.item_list || value.aweme_list);
+      add(value.item || value.aweme || value.awemeInfo);
+      if (value.ItemModule) add(Object.values(value.ItemModule).slice(0, 200));
+    };
+    read(root);
+    if (root && typeof root === 'object') {
+      read(root.data);
+      read(root.props && root.props.pageProps);
+      const scopes = root.__DEFAULT_SCOPE__;
+      if (scopes) {
+        for (const key of ['webapp.updated-items', 'webapp.video-detail', 'webapp.user-detail', 'webapp.user-post', 'webapp.user-post-list', 'webapp.recommend-list', 'webapp.explore', 'webapp.friends', 'webapp.following']) read(scopes[key]);
+      }
+    }
+    return out;
+  }
+
+  function scanTikTokOnDemand() {
+    const detailId = detailIdFromScope(currentScope);
+    const profile = currentScope.match(/^tiktok:user:(.+)$/);
+    const source = detailId ? 'detail' : 'feed';
+    const remember = root => rememberMany(collectTikTok(root), currentScope, source);
+    for (const id of ['__UNIVERSAL_DATA_FOR_REHYDRATION__', 'SIGI_STATE', '__NEXT_DATA__']) remember(jsonFromScript(id));
+    remember(window.__UNIVERSAL_DATA_FOR_REHYDRATION__);
+    remember(window.SIGI_STATE);
+    const media = Array.from(document.querySelectorAll('video')).slice(0, 30);
+    // React props are inspected only along a bounded media ancestor chain, not the app tree.
+    for (const video of media) {
+      let node = video;
+      for (let depth = 0; node && depth < 7 && node !== document.body; depth++, node = node.parentElement) {
+        for (const key of Object.keys(node).filter(key => /^__react(?:Props|Fiber)\$/.test(key)).slice(0, 2)) {
+          let fiber = node[key];
+          for (let level = 0; fiber && level < 12; level++, fiber = fiber.return) {
+            const props = fiber.memoizedProps || fiber.pendingProps || fiber;
+            remember(props);
+            remember(props && props.data);
+          }
         }
       }
-    })(root, 0);
-    return out;
+    }
+    scanDomVideos();
+    if (profile) {
+      for (const link of Array.from(document.querySelectorAll('a[href*="/video/"],a[href*="/photo/"]')).slice(0, 200)) {
+        try {
+          const url = new URL(link.getAttribute('href'), location.origin);
+          const match = url.pathname.match(/^\/@([^/]+)\/(?:video|photo)\/(\d+)\/?$/);
+          if (Core.siteFromUrl(url.href) !== 'tiktok' || !match || decodeURIComponent(match[1]).toLowerCase() !== profile[1]) continue;
+          rememberItem({ id: match[2], ownerId: profile[1], title: link.textContent || document.title, pageUrl: url.href }, currentScope, 'feed');
+        } catch (_) {}
+      }
+    }
+    return publish();
   }
 
   function trustedTikTokApi(raw) {
@@ -998,6 +1046,10 @@
     let node = element;
     for (let depth = 0; node && depth < 18; depth++, node = node.parentElement) {
       if (!node.getAttribute) continue;
+      if (site === 'tiktok') {
+        const playerId = String(node.id || '').match(/^xgwrapper-\d+-(\d{8,})$/);
+        if (playerId) return playerId[1];
+      }
       for (const name of ['data-e2e-vid', 'data-aweme-id', 'data-item-id', 'data-video-id', 'data-note-id']) {
         const value = node.getAttribute(name);
         if (value && (site === 'xhs' ? /^[\w-]{8,100}$/.test(value) : /^\d{8,}$/.test(value))) return value;
@@ -1007,6 +1059,7 @@
         ? href.match(/\/(?:explore|discovery\/item)\/([\w-]+)/)
         : href.match(/\/(?:video|photo|note)\/(\d+)/);
       if (ownMatch) return ownMatch[1];
+      if (site === 'tiktok' && (node === document.body || node === document.documentElement)) break;
       const link = node.querySelector && node.querySelector(site === 'xhs'
         ? 'a[href*="/explore/"],a[href*="/discovery/item/"]'
         : 'a[href*="/video/"],a[href*="/photo/"],a[href*="/note/"]');
@@ -1027,6 +1080,7 @@
         if (id) {
           const old = [...catalog.values()].find(item => item.id === id);
           if (old) rememberItem(old, currentScope, !video.paused ? 'detail' : old.source);
+          if (site === 'tiktok' && old && old.videos.length) return;
         }
         if (!/^https:\/\//i.test(src) || !Core.isAllowedMediaUrl(src, site)) return;
         // 短视频信息流里无 ID 的预创建 video 不属于当前作品，纳入缓存会造成批量重复或下错视频。
@@ -1035,7 +1089,7 @@
           id: id || 'dom-' + simpleHash(src),
           title: document.title,
           thumb: Core.isAllowedMediaUrl(video.poster, site) ? video.poster : '',
-          videos: [{ url: src, label: !video.paused ? '当前播放' : '页面视频' }],
+          videos: [{ url: src, label: !video.paused ? '当前播放' : '页面视频', width: site === 'tiktok' ? video.videoWidth : 0, height: site === 'tiktok' ? video.videoHeight : 0 }],
           audios: []
         }, currentScope, !video.paused ? 'detail' : 'feed');
       });
@@ -1108,6 +1162,10 @@
     setTimeout(rescanCurrentPage, 150);
     setTimeout(rescanCurrentPage, 800);
   }
+
+  // TikTok is not declared in the MAIN content-script matches. The background executes
+  // this file only for an explicit capture request; return before all permanent hooks.
+  if (site === 'tiktok') return scanTikTokOnDemand();
 
   hookNetwork();
 

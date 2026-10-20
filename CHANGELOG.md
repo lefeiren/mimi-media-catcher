@@ -1,0 +1,19 @@
+# Changelog / 更新记录
+
+## 0.5.6 — 2026-10-20
+
+- TikTok 改为按需识别：移除自动 MAIN 注入、常驻 fetch/XHR/history Hook、周期扫描和全页 MutationObserver。
+- 浮动按钮只保留一个，事件驱动更新，不改动播放器容器样式或播放状态。
+- 用明确数据路径和受限的媒体组件链代替 14,000 节点递归遍历，支持当前 `webapp.updated-items` 和播放器作品 ID。
+- 保留视频画质、音频、封面、图文和创作者主页批量下载；批量解析只在用户启动任务时运行。
+- 按需请求合并去重，校验顶层 TikTok 页面身份；导航后丢弃旧结果，关闭菜单后不自动重新打开。
+- 升级后需要刷新或重新打开 TikTok 标签页，清除旧版 Hook。
+
+### English
+
+- TikTok now parses media on demand, without automatic MAIN injection, permanent network/history hooks, periodic scans, or a document-wide MutationObserver.
+- One event-driven floating control is used without changing the native player container or playback state.
+- Explicit data paths and bounded media component inspection replace recursive application-state traversal, including support for `webapp.updated-items` and native player IDs.
+- Video qualities, audio, covers, image posts, and profile batches remain available. Batch resolution runs only during a user-started job.
+- Concurrent capture requests are deduplicated; top-frame identity and navigation are checked, and closed menus stay closed when results arrive.
+- Reload or reopen TikTok tabs after upgrading to remove hooks left by older versions.

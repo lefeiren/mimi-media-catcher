@@ -31,6 +31,16 @@ test('manifest has no broad all-sites access or third-party X resolver', () => {
   assert.equal(hosts.some(host => /fxtwitter/i.test(host)), false);
 });
 
+test('TikTok has no automatic MAIN script and can only capture through on-demand scripting', () => {
+  const appliesToTikTok = entry => entry.matches.includes('*://*.tiktok.com/*');
+  assert.equal(manifest.content_scripts.some(entry => entry.world === 'MAIN' && appliesToTikTok(entry)), false);
+  assert.equal(manifest.content_scripts.some(entry => entry.world === 'ISOLATED' && appliesToTikTok(entry)), true);
+  assert.equal(manifest.permissions.includes('scripting'), true);
+  for (const host of ['*://x.com/*', '*://*.douyin.com/*', '*://*.xiaohongshu.com/*']) {
+    assert.equal(manifest.content_scripts.filter(entry => entry.matches.includes(host)).length, 2);
+  }
+});
+
 test('Xiaohongshu detail media prefers the current route over residual feed links', () => {
   assert.match(bridgeSource, /element\.closest\('#noteContainer,\.note-detail-mask'\)/);
   assert.match(bridgeSource, /if \(current\) return current\[1\];/);

@@ -49,9 +49,13 @@ function photoItem(id, ownerId) {
   };
 }
 
-function runTikTokPage(pageUrl, items) {
-  const embedded = JSON.stringify({ __DEFAULT_SCOPE__: { 'webapp.video-detail': { itemInfo: { itemStruct: items } } } });
+function runTikTokPage(pageUrl, items, options = {}) {
+  const embedded = JSON.stringify(options.embedded || { __DEFAULT_SCOPE__: { 'webapp.video-detail': { itemInfo: { itemStruct: items } } } });
   const messages = [];
+  const effects = { timers: 0, intervals: 0, listeners: 0, posts: 0 };
+  const originalFetch = () => {};
+  const originalOpen = () => {};
+  const originalPush = () => {};
   const page = new URL(pageUrl);
   const document = {
     documentElement: {},
@@ -59,26 +63,33 @@ function runTikTokPage(pageUrl, items) {
     getElementById(id) {
       return id === '__UNIVERSAL_DATA_FOR_REHYDRATION__' ? { textContent: embedded } : null;
     },
-    querySelectorAll() { return []; },
-    addEventListener() {}
+    querySelectorAll(selector) { return selector === 'video' ? options.videos || [] : options.links || []; },
+    addEventListener() { effects.listeners++; }
   };
   const context = {
     URL,
     document,
     location: page,
-    history: { pushState() {}, replaceState() {} },
-    addEventListener() {},
-    setTimeout(fn) { fn(); return 1; },
+    history: { pushState: originalPush, replaceState() {} },
+    fetch: originalFetch,
+    XMLHttpRequest: { prototype: { open: originalOpen, send() {} } },
+    addEventListener() { effects.listeners++; },
+    setTimeout(fn) { effects.timers++; fn(); return 1; },
     clearTimeout() {},
-    setInterval() { return 1; },
-    postMessage(payload) { messages.push(payload); }
+    setInterval() { effects.intervals++; return 1; },
+    postMessage(payload) { effects.posts++; messages.push(payload); },
+    SIGI_STATE: options.state
   };
   context.window = context;
   context.globalThis = context;
   vm.createContext(context);
   vm.runInContext(coreSource, context, { filename: 'shared/core.js' });
-  vm.runInContext(injectSource, context, { filename: 'content/inject.js' });
-  return messages.filter(message => message && message.__mimi_dl_v2__).at(-1);
+  const payload = vm.runInContext(injectSource, context, { filename: 'content/inject.js' });
+  assert.equal(context.fetch, originalFetch);
+  assert.equal(context.XMLHttpRequest.prototype.open, originalOpen);
+  assert.equal(context.history.pushState, originalPush);
+  assert.deepEqual(effects, { timers: 0, intervals: 0, listeners: 0, posts: 0 });
+  return payload;
 }
 
 test('parses TikTok embedded data with three qualities, cover and audio', () => {
@@ -115,4 +126,58 @@ test('parses a TikTok photo post and keeps every carousel image', () => {
   assert.equal(payload.items[0].images.length, 3);
   assert.match(payload.items[0].images[2].url, /\/3\.jpeg$/);
   assert.equal(payload.items[0].audios.length, 1);
+});
+
+test('does not traverse unrelated application state or run permanent hooks', () => {
+  const state = { ItemModule: { one: item('7412345678901234567', 'creator') } };
+  Object.defineProperty(state, 'unrelatedStore', { enumerable: true, get() { throw new Error('must not visit unrelated stores'); } });
+  const payload = runTikTokPage('https://www.tiktok.com/@creator', [], { state });
+  assert.equal(payload.items.length, 1);
+  assert.equal(payload.stats.errors, 0);
+});
+
+test('reads the current SPA video from bounded React props and ignores sibling posts', () => {
+  const id = '7412345678901234567';
+  const current = item(id, 'creator');
+  const video = {
+    __reactFiber$test: { memoizedProps: { item: current }, return: null },
+    getAttribute(name) { return name === 'data-video-id' ? id : ''; },
+    parentElement: null,
+    paused: false
+  };
+  const payload = runTikTokPage('https://www.tiktok.com/foryou', [], { videos: [video] });
+  assert.equal(payload.items.length, 1);
+  assert.equal(payload.items[0].id, id);
+  assert.equal(payload.items[0].source, 'detail');
+});
+
+test('keeps only exact detail IDs when embedded state contains recommendations', () => {
+  const payload = runTikTokPage('https://www.tiktok.com/@creator/video/7412345678901234567', [
+    item('7412345678901234568', 'other'), item('7412345678901234567', 'creator')
+  ]);
+  assert.deepEqual(Array.from(payload.items, entry => entry.id), ['7412345678901234567']);
+});
+
+test('keeps unloaded profile cards as exact links for user-started batch resolution', () => {
+  const makeLink = href => ({ getAttribute() { return href; }, textContent: 'Profile card' });
+  const payload = runTikTokPage('https://www.tiktok.com/@creator', [], { links: [
+    makeLink('/@creator/photo/7412345678901234567'),
+    makeLink('/@other/video/7412345678901234568'),
+    makeLink('https://tiktok.com.evil.test/@creator/video/7412345678901234569')
+  ] });
+  assert.equal(payload.items.length, 1);
+  assert.equal(payload.items[0].id, '7412345678901234567');
+  assert.equal(payload.items[0].pageUrl, 'https://www.tiktok.com/@creator/photo/7412345678901234567');
+});
+
+test('parses the live updated-items path and binds the exact native player ID', () => {
+  const id = '7412345678901234567';
+  const wrapper = { id: 'xgwrapper-0-' + id, getAttribute() { return ''; }, parentElement: null };
+  const video = { getAttribute() { return ''; }, parentElement: wrapper, paused: false, currentSrc: 'blob:player' };
+  const payload = runTikTokPage('https://www.tiktok.com/foryou', [], {
+    embedded: { __DEFAULT_SCOPE__: { 'webapp.updated-items': [item(id, 'creator')] } }, videos: [video]
+  });
+  assert.equal(payload.items[0].id, id);
+  assert.equal(payload.items[0].source, 'detail');
+  assert.equal(payload.items[0].videos.length, 3);
 });

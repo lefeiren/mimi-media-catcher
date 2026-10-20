@@ -2,7 +2,7 @@
 
 **咪咪抓视频（Mimi Media Catcher）** 是一款本地运行的 Chrome Manifest V3 媒体下载扩展，面向 X、抖音、TikTok 和小红书的日常视频与图文保存场景。
 
-> 当前版本：`v0.5.5`  
+> 当前版本：`v0.5.6`<br>
 > 项目不使用第三方解析服务，不上传浏览记录。
 
 [English](#english)
@@ -35,6 +35,9 @@
 - 支持 For You、Following、Friends、Explore、作品详情和创作者主页。
 - 支持最多三档视频画质、封面、音频和 Photo 多图作品。
 - 只有真正的 `@creator` 主页开放批量下载。
+- 采用按需识别：点击浮动按钮或打开扩展时才解析页面已有数据。日常浏览不会注入 MAIN 网络 Hook、定时扫描页面或监听整页 DOM 变化。
+- 页面仅保留一个事件驱动的浮动按钮，不改动播放器容器和播放状态。图文也可从扩展弹窗识别下载。
+- 主页批量列表读取当前已加载的作品；滚动加载更多后，点击「重新抓取」更新。链接批量解析只在用户启动任务后临时运行。
 
 ### 小红书
 
@@ -51,6 +54,8 @@
 3. 开启右上角的“开发者模式”。
 4. 点击“加载已解压的扩展程序”，选择仓库根目录。
 5. 更新代码后，在扩展管理页点击“重新加载”，并刷新已打开的目标网页。
+
+从旧版本升级到 `v0.5.6` 时，必须完整刷新或关闭重开 TikTok 标签页，才能移除旧版本已经挂在页面里的网络 Hook。
 
 ## 使用
 
@@ -98,7 +103,7 @@ jq empty manifest.json
 
 **Mimi Media Catcher** is a locally running Chrome Manifest V3 extension for saving videos and image posts from X, Douyin, TikTok, and Xiaohongshu.
 
-> Current version: `v0.5.5`  
+> Current version: `v0.5.6`<br>
 > No third-party parsing service is used, and browsing history is never uploaded.
 
 ### Features
@@ -106,6 +111,7 @@ jq empty manifest.json
 - **X:** Detects videos in posts, offers up to three available qualities plus cover download, and supports the extension popup. Batch downloading is intentionally disabled.
 - **Douyin:** Supports Home, Recommended, Following, Friends, Featured, creator profiles, personal profiles, detail pages, and video modals. Video, cover, audio, single-image, multi-image, and creator-profile batch downloads are supported.
 - **TikTok:** Supports For You, Following, Friends, Explore, detail pages, and `@creator` profiles. Video qualities, covers, audio, Photo posts, and creator-profile batch downloads are supported.
+- **TikTok performance:** Media is parsed only when you click the floating control or open the extension. Normal browsing uses no MAIN-world network hooks, periodic page scans, or document-wide MutationObserver. A single event-driven floating control is displayed without modifying the player container or playback state. Profile batches use already-loaded cards; scroll and click rescan to update. Link resolution runs only during a user-started batch job.
 - **Xiaohongshu:** Supports Explore, Search, note details, and creator profiles. Video qualities, covers, single images, multi-image download, and creator-profile batch download are supported. Floating controls are placed at the top-left to avoid the native carousel counter.
 - Media is matched to the active post by its ID, route, and media URL to avoid stale items after single-page navigation.
 
@@ -116,6 +122,8 @@ jq empty manifest.json
 3. Enable **Developer mode**.
 4. Select **Load unpacked** and choose the repository root directory.
 5. After updating the source, reload the extension and refresh any already-open target pages.
+
+When upgrading to `v0.5.6`, fully reload or reopen TikTok tabs to remove any network hooks left by the previous version.
 
 ### Usage
 

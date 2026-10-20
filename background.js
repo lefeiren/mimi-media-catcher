@@ -3,6 +3,42 @@ importScripts('shared/core.js');
 
 const Core = self.MimiCore;
 const JOB_KEY = 'mimi_batch';
+const tiktokCaptures = new Map();
+
+function captureTikTok(tabId) {
+  if (tiktokCaptures.has(tabId)) return tiktokCaptures.get(tabId);
+  const pending = (async () => {
+    const tab = await chrome.tabs.get(tabId);
+    if (Core.siteFromUrl(tab.url) !== 'tiktok') throw new Error('当前页面不是 TikTok');
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] }, world: 'MAIN',
+      files: ['shared/core.js', 'content/inject.js']
+    });
+    const payload = results && results[0] && results[0].result;
+    const latest = await chrome.tabs.get(tabId);
+    if (latest.url !== tab.url || !payload || payload.pageUrl !== latest.url || payload.site !== 'tiktok') {
+      throw new Error('页面已切换，请重新识别');
+    }
+    return payload;
+  })().finally(() => tiktokCaptures.delete(tabId));
+  tiktokCaptures.set(tabId, pending);
+  return pending;
+}
+
+async function waitForTikTokItem(tabId, targetId) {
+  // Runs only inside a user-started link batch; it stops with this one tab/job.
+  const deadline = Date.now() + 25000;
+  while (Date.now() < deadline) {
+    const tab = await chrome.tabs.get(tabId);
+    if (tab.status === 'complete') {
+      const message = await captureTikTok(tabId);
+      const item = selectExactItem(message, 'tiktok', targetId);
+      if (item) return { message, item };
+    }
+    await new Promise(resolve => setTimeout(resolve, 1500));
+  }
+  throw new Error('等待精确作品识别超时');
+}
 
 function normalizedFilename(filename, kind) {
   const fallbackExt = kind === 'audio' ? '.mp3' : kind === 'image' ? '.jpg' : '.mp4';
@@ -105,7 +141,9 @@ async function runLinkBatch(job, urls) {
       const targetId = Core.extractContentId(pageUrl, site);
       const tab = await chrome.tabs.create({ url: pageUrl, active: false });
       tabId = tab.id;
-      const found = await waitForExactItem(tabId, site, targetId, 25000);
+      const found = site === 'tiktok'
+        ? await waitForTikTokItem(tabId, targetId)
+        : await waitForExactItem(tabId, site, targetId, 25000);
       const item = found.item;
       const stem = Core.sanitizeFilename((item.author ? item.author + '_' : '') + item.title);
       const video = item.videos && item.videos[0];
@@ -165,6 +203,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
     if (!message || typeof message !== 'object') {
       sendResponse({ ok: false, error: '无效消息' });
+      return;
+    }
+    if (message.type === 'tiktok_capture') {
+      if (!senderIsTrusted(sender, 'tiktok', true) || !sender.tab || sender.frameId !== 0 || Core.siteFromUrl(sender.url) !== 'tiktok') {
+        sendResponse({ ok: false, error: '仅 TikTok 顶层页面可请求识别' });
+        return;
+      }
+      sendResponse({ ok: true, payload: await captureTikTok(sender.tab.id) });
       return;
     }
     if (message.type === 'download') {
