@@ -386,16 +386,42 @@
 
   /* ---------------- X ---------------- */
   function xVideoItems(tweet) {
-    const legacy = tweet && (tweet.legacy || tweet);
+    if (!tweet || typeof tweet !== 'object') return [];
+    const legacy = tweet.legacy || tweet;
     const tweetId = String((tweet && (tweet.rest_id || tweet.id_str)) || legacy.id_str || '');
     if (!/^\d+$/.test(tweetId)) return [];
     const entities = legacy.extended_entities || legacy.extendedEntities || {};
-    const media = entities.media || [];
-    const title = legacy.full_text || legacy.text || 'X 视频';
+    // 新版 X 将媒体和正文移到帖子顶层；旧版及部分时间线仍使用 legacy。
+    const media = Array.isArray(tweet.media_entities2) && tweet.media_entities2.length
+      ? tweet.media_entities2 : (entities.media || (legacy.entities && legacy.entities.media) || []);
+    if (!Array.isArray(media)) return [];
+    const allMedia = media.slice();
+    // X 的网站链接卡片/推广视频放在 unified_card 的 JSON 字符串中，
+    // 并不出现在常规 extended_entities.media 里。
+    const card = tweet.card && (tweet.card.legacy || tweet.card);
+    const bindings = card && (card.binding_values || card.bindingValues);
+    const unified = Array.isArray(bindings)
+      ? bindings.find(binding => binding && binding.key === 'unified_card')?.value
+      : bindings && bindings.unified_card;
+    const cardText = unified && (unified.string_value || unified.stringValue);
+    if (typeof cardText === 'string' && cardText.length <= 200000) {
+      try {
+        const cardData = JSON.parse(cardText);
+        const cardMedia = cardData && cardData.media_entities;
+        if (cardMedia && typeof cardMedia === 'object') {
+          for (const entry of Object.values(cardMedia)) {
+            if (entry && !allMedia.some(item => item && item.media_key && item.media_key === entry.media_key)) allMedia.push(entry);
+          }
+        }
+      } catch (_) { /* 不是有效卡片数据，继续处理常规媒体。 */ }
+    }
+    const title = (tweet.note_tweet && tweet.note_tweet.note_tweet_results && tweet.note_tweet.note_tweet_results.result && tweet.note_tweet.note_tweet_results.result.text) ||
+      (tweet.details && tweet.details.full_text) || legacy.full_text || legacy.text || 'X 视频';
     const author = tweet.core && tweet.core.user_results && tweet.core.user_results.result;
-    const authorName = author && author.legacy && (author.legacy.name || author.legacy.screen_name);
+    const authorInfo = author && (author.core || author.legacy);
+    const authorName = authorInfo && (authorInfo.name || authorInfo.screen_name);
     const out = [];
-    media.forEach((entry, index) => {
+    allMedia.forEach((entry, index) => {
       const info = entry && (entry.video_info || entry.videoInfo);
       if (!info || !Array.isArray(info.variants)) return;
       const candidates = info.variants
@@ -426,9 +452,10 @@
     const seen = new Set();
     let nodes = 0;
     (function walk(value, depth) {
-      if (!value || typeof value !== 'object' || depth > 18 || nodes++ > 16000 || seen.has(value)) return;
+      // X 的个人主页把帖子放进 timeline module 的多层包装中，18 层会漏掉作品。
+      if (!value || typeof value !== 'object' || depth > 30 || nodes++ > 16000 || seen.has(value)) return;
       seen.add(value);
-      if (!Array.isArray(value) && (value.rest_id || value.id_str) && (value.legacy || value.extended_entities)) {
+      if (!Array.isArray(value) && (value.rest_id || value.id_str) && (value.legacy || value.extended_entities || value.media_entities2)) {
         for (const item of xVideoItems(value)) {
           if (!keys.has(item.id)) { keys.add(item.id); out.push(item); }
         }

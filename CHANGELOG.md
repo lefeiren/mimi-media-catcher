@@ -1,5 +1,17 @@
 # Changelog / 更新记录
 
+## 0.5.7 — 2026-11-23
+
+- X 视频识别兼容新版 `media_entities2`、帖子正文及作者信息，同时保留旧数据格式。
+- 识别 X 网站链接卡片中的视频，信息流弹窗不再用无关视频兜底。
+- 扩充 X 新旧响应和恶意媒体域名的回归测试。
+
+### English
+
+- Recognize X's newer media, post text and author fields while retaining support for the previous response format.
+- Recognize videos embedded in website cards and avoid selecting unrelated videos in the feed popup.
+- Add regression coverage for both response formats and untrusted media hosts.
+
 ## 0.5.6 — 2026-10-20
 
 - TikTok 改为按需识别：移除自动 MAIN 注入、常驻 fetch/XHR/history Hook、周期扫描和全页 MutationObserver。

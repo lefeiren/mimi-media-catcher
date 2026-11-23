@@ -166,6 +166,7 @@ function videoButtons(it, siteName) {
 
 // 沉浸式信息流：当前作品必须精确识别，猜错比不显示更有害
 function isShortVideoFeed(url, site) {
+  if (site === 'x') return !/\/status\/\d+/.test(String(url || ''));
   if (!['douyin', 'tiktok', 'xhs'].includes(site)) return false;
   try {
     const fallback = site === 'tiktok' ? 'https://www.tiktok.com/' : site === 'xhs' ? 'https://www.xiaohongshu.com/explore' : 'https://www.douyin.com/';
