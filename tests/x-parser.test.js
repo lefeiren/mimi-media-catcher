@@ -21,10 +21,15 @@ const video = {
 };
 
 async function capture(json, requestUrl = 'https://x.com/i/api/graphql/current/UserOriginalsTimeline') {
+  return captureSequence([json], requestUrl);
+}
+
+async function captureSequence(responses, requestUrl = 'https://x.com/i/api/graphql/current/UserOriginalsTimeline', pageUrl = 'https://x.com/example') {
   const messages = [];
+  let responseIndex = 0;
   const context = {
     URL,
-    location: new URL('https://x.com/example'),
+    location: new URL(pageUrl),
     history: { pushState() {}, replaceState() {} },
     document: { documentElement: {}, readyState: 'complete', addEventListener() {}, querySelectorAll() { return []; } },
     addEventListener() {},
@@ -32,15 +37,20 @@ async function capture(json, requestUrl = 'https://x.com/i/api/graphql/current/U
     clearTimeout() {},
     setInterval() { return 1; },
     postMessage(payload) { messages.push(payload); },
-    fetch() { return Promise.resolve({ headers: { get() { return 'application/json'; } }, clone() { return { json: async () => json }; } }); }
+    fetch() {
+      const json = responses[responseIndex++];
+      return Promise.resolve({ headers: { get() { return 'application/json'; } }, clone() { return { json: async () => json }; } });
+    }
   };
   context.window = context;
   context.globalThis = context;
   vm.createContext(context);
   vm.runInContext(coreSource, context);
   vm.runInContext(injectSource, context);
-  await context.fetch(requestUrl);
-  await new Promise(resolve => setImmediate(resolve));
+  for (const ignored of responses) {
+    await context.fetch(requestUrl);
+    await new Promise(resolve => setImmediate(resolve));
+  }
   return messages.filter(message => message && message.__mimi_dl_v2__).at(-1);
 }
 
@@ -59,6 +69,32 @@ test('recognizes current X media_entities2 responses and three real qualities', 
   assert.equal(item.author, 'Creator');
   assert.equal(item.thumb, video.media_url_https);
   assert.deepEqual(Array.from(item.videos, option => option.label), ['1080p · 高清', '720p · 标清', '360p · 流畅']);
+});
+
+test('keeps recent X timeline videos available after a long session', async () => {
+  const tweet = number => ({ rest_id: String(BigInt(id) + BigInt(number)), legacy: { full_text: 'Video ' + number, extended_entities: { media: [video] } } });
+  const batches = [];
+  for (let start = 0; start < 250; start += 25) batches.push({ entries: Array.from({ length: 25 }, (_, index) => tweet(start + index)) });
+  const payload = await captureSequence(batches);
+  assert.equal(payload.items.length, 200);
+  assert.ok(payload.items.some(item => item.tweetId === tweet(249).rest_id));
+  assert.ok(!payload.items.some(item => item.tweetId === tweet(0).rest_id));
+});
+
+test('recently revisited X videos survive cache eviction', async () => {
+  const tweet = number => ({ rest_id: String(BigInt(id) + BigInt(number)), legacy: { extended_entities: { media: [video] } } });
+  const batches = [];
+  for (let start = 0; start < 590; start += 25) batches.push({ entries: Array.from({ length: Math.min(25, 590 - start) }, (_, index) => tweet(start + index)) });
+  batches.push({ entries: [tweet(0)] });
+  batches.push({ entries: Array.from({ length: 25 }, (_, index) => tweet(590 + index)) });
+  const payload = await captureSequence(batches);
+  assert.ok(payload.items.some(item => item.tweetId === tweet(0).rest_id));
+  assert.ok(payload.items.some(item => item.tweetId === tweet(614).rest_id));
+});
+
+test('X detail pages do not substitute unrelated recommended videos', async () => {
+  const payload = await captureSequence([{ tweet: { rest_id: id, legacy: { extended_entities: { media: [video] } } } }], undefined, 'https://x.com/example/status/1888888888888888888');
+  assert.equal(payload.items.length, 0);
 });
 
 test('continues to recognize legacy X responses', async () => {

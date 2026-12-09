@@ -1,5 +1,17 @@
 # Changelog / 更新记录
 
+## 0.5.8 — 2026-12-09
+
+- 修复 X 长时间浏览后较新视频可能无法识别的问题，并在重复识别时更新缓存顺序。
+- 避免将屏幕外正在播放的视频或信息流中旧的详情作品误认为当前视频。
+- 新增长时间浏览、缓存淘汰及详情页匹配的回归测试。
+
+### English
+
+- Keep recently seen X videos available during long browsing sessions and refresh their cache order.
+- Avoid selecting off-screen playing videos or stale detail items as the current feed video.
+- Add regression coverage for long sessions, cache eviction and detail-page matching.
+
 ## 0.5.7 — 2026-11-23
 
 - X 视频识别兼容新版 `media_entities2`、帖子正文及作者信息，同时保留旧数据格式。

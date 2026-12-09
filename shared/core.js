@@ -5,7 +5,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : self, function () {
   'use strict';
 
-  const VERSION = '0.5.7';
+  const VERSION = '0.5.8';
   const PAGE_HOSTS = {
     douyin: ['douyin.com'],
     x: ['x.com', 'twitter.com'],

@@ -219,7 +219,9 @@ async function loadPage(retryCount) {
   }
   const poster = res.playingPoster;
   if (!it && poster) it = mediaItems.find(i => i.thumb && thumbMatch(poster, i.thumb)) || null;
-  if (!it) it = mediaItems.find(i => i.source === 'detail') || null;
+  if (!it && !(res.site === 'x' && isShortVideoFeed(res.pageUrl, res.site))) {
+    it = mediaItems.find(i => i.source === 'detail') || null;
+  }
   // 信息流页面不许用"第一项"兜底——那大概率是别的作品；其他页面保留旧行为
   if (!it && !isShortVideoFeed(res.pageUrl, res.site)) it = mediaItems[0] || null;
   if (!it) {

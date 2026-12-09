@@ -101,7 +101,7 @@
     });
   }
   globalThis.MimiCore = Object.freeze({
-    VERSION: '0.5.7', hostMatches, siteFromHost, isDouyinProfileUrl, isTikTokProfileUrl, isXhsProfileUrl, isAllowedMediaUrl,
+    VERSION: '0.5.8', hostMatches, siteFromHost, isDouyinProfileUrl, isTikTokProfileUrl, isXhsProfileUrl, isAllowedMediaUrl,
     sanitizeFilename, mediaExtension, resolutionFromUrl, pickThreeQualities
   });
 })();

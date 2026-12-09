@@ -2,7 +2,7 @@
 
 **咪咪抓视频（Mimi Media Catcher）** 是一款本地运行的 Chrome Manifest V3 媒体下载扩展，面向 X、抖音、TikTok 和小红书的日常视频与图文保存场景。
 
-> 当前版本：`v0.5.7`<br>
+> 当前版本：`v0.5.8`<br>
 > 项目不使用第三方解析服务，不上传浏览记录。
 
 [English](#english)
@@ -103,7 +103,7 @@ jq empty manifest.json
 
 **Mimi Media Catcher** is a locally running Chrome Manifest V3 extension for saving videos and image posts from X, Douyin, TikTok, and Xiaohongshu.
 
-> Current version: `v0.5.7`<br>
+> Current version: `v0.5.8`<br>
 > No third-party parsing service is used, and browsing history is never uploaded.
 
 ### Features

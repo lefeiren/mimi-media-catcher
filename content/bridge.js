@@ -222,6 +222,7 @@
         const rect = media.getBoundingClientRect();
         const visibleWidth = Math.max(0, Math.min(innerWidth, rect.right) - Math.max(0, rect.left));
         const visibleHeight = Math.max(0, Math.min(innerHeight, rect.bottom) - Math.max(0, rect.top));
+        if (site === 'x' && visibleWidth * visibleHeight <= 10000) return { media, score: 0 };
         const playing = media.tagName === 'VIDEO' && !media.paused && !media.ended && media.readyState >= 2 ? 1 : 0;
         return { media, score: playing * 1e12 + visibleWidth * visibleHeight };
       })

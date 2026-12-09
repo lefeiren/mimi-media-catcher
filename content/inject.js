@@ -179,10 +179,16 @@
       normalized.scopes = new Set();
     }
     normalized.scopes.add(scope);
+    // X timelines can stay open for hours: refresh recency when an item is seen again.
+    if (site === 'x' && old) catalog.delete(key);
     catalog.set(key, normalized);
     let order = scopeOrder.get(scope);
     if (!order) { order = []; scopeOrder.set(scope, order); }
-    if (!order.includes(key)) {
+    if (site === 'x') {
+      const index = order.indexOf(key);
+      if (index >= 0) order.splice(index, 1);
+      order.push(key);
+    } else if (!order.includes(key)) {
       if (normalized.source === 'detail') order.unshift(key);
       else order.push(key);
     }
@@ -224,6 +230,7 @@
     if (detailId) {
       const exact = [...catalog.values()].filter(item => item.id === detailId || item.tweetId === detailId);
       if (exact.length) return exact.map(item => publicItem(item, true)).slice(0, 10);
+      if (site === 'x') return [];
     }
     const order = scopeOrder.get(currentScope) || [];
     let items = order.map(key => catalog.get(key)).filter(Boolean);
@@ -242,7 +249,8 @@
       const profileId = decodeURIComponent(xhsProfile[1]);
       items = items.filter(item => String(item.ownerId || '') === profileId);
     }
-    return items.map(item => publicItem(item, false)).slice(0, 200);
+    const visibleItems = site === 'x' ? items.slice(-200) : items.slice(0, 200);
+    return visibleItems.map(item => publicItem(item, false));
   }
 
   function routeKind() {
