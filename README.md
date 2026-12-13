@@ -5,6 +5,8 @@
 > 当前版本 [`v0.6.1`](CHANGELOG.md)<br>
 > 项目不使用第三方解析服务，不上传浏览记录。
 
+有问题或建议，欢迎在 X 上联系我 [@lefeiren129](https://x.com/lefeiren129)。
+
 [English](#english)
 
 ## 主要功能
@@ -120,6 +122,8 @@ jq empty manifest.json
 
 > Current version [`v0.6.1`](CHANGELOG.md)<br>
 > No third-party parsing service is used, and browsing history is never uploaded.
+
+For questions or feedback, contact me on X at [@lefeiren129](https://x.com/lefeiren129).
 
 ### Features
 
