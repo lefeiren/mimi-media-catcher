@@ -181,3 +181,25 @@ test('parses the live updated-items path and binds the exact native player ID', 
   assert.equal(payload.items[0].source, 'detail');
   assert.equal(payload.items[0].videos.length, 3);
 });
+
+test('empty exact TikTok detail ignores recommendations and anonymous preloaded videos', () => {
+  const page = 'https://www.tiktok.com/@creator/photo/100000002';
+  const videos = [{ paused: true, currentSrc: 'https://v16-webapp-prime.tiktok.com/video/other.mp4' }];
+  assert.equal(runTikTokPage(page, item('100000001', 'creator'), { videos }).items.length, 0);
+});
+
+test('TikTok retains validated backup addresses and reports structured carousel size', () => {
+  const clip = item('100000001', 'creator');
+  clip.video.bitrateInfo[0].PlayAddr.UrlList.unshift('https://example.org/not-media');
+  const payload = runTikTokPage('https://www.tiktok.com/@creator', [clip, photoItem('100000002', 'creator')]);
+  assert.equal(payload.items[0].videos.length, 3);
+  assert.equal(payload.items[1].imageCount, 3);
+  assert.equal(payload.items[1].imagesComplete, true);
+});
+
+test('long TikTok profiles retain more than 200 eligible works without persistent hooks', () => {
+  const links = Array.from({ length: 250 }, (_, i) => ({ getAttribute() { return '/@creator/photo/' + (100000000 + i); } }));
+  const payload = runTikTokPage('https://www.tiktok.com/@creator', [], { links });
+  assert.equal(payload.items.length, 250);
+  assert.equal(payload.items.at(-1).id, '100000249');
+});

@@ -21,8 +21,6 @@
       "matches": [
         "*://*.douyin.com/*",
         "*://*.xiaohongshu.com/*",
-        "*://*.youtube.com/*",
-        "*://youtu.be/*",
         "*://x.com/*",
         "*://twitter.com/*"
       ],
@@ -32,14 +30,16 @@
     {
       "js": [
         "shared/core-isolated.js",
+        "shared/youtube.js",
         "content/bridge.js"
       ],
       "matches": [
         "*://*.douyin.com/*",
         "*://*.tiktok.com/*",
         "*://*.xiaohongshu.com/*",
-        "*://*.youtube.com/*",
-        "*://youtu.be/*",
+        "https://www.youtube.com/*",
+        "https://m.youtube.com/*",
+        "https://youtube.com/*",
         "*://x.com/*",
         "*://twitter.com/*"
       ],
@@ -47,26 +47,28 @@
       "world": "ISOLATED"
     }
   ],
-  "description": "X、抖音、TikTok 与小红书视频和图文下载，支持多档画质、单条作品与创作者主页批量下载。",
+  "description": "X、抖音、TikTok、小红书和 YouTube 视频下载，支持多档画质、单条作品与部分平台的创作者主页批量下载。",
   "host_permissions": [
     "*://*.douyin.com/*",
     "*://*.tiktok.com/*",
     "*://*.xiaohongshu.com/*",
-    "*://*.youtube.com/*",
-    "*://youtu.be/*",
+    "https://www.youtube.com/*",
+    "https://m.youtube.com/*",
+    "https://youtube.com/*",
     "*://x.com/*",
     "*://twitter.com/*"
   ],
   "manifest_version": 3,
+  "message_serialization": "structured_clone",
   "name": "咪咪抓视频",
   "permissions": [
     "downloads",
+    "offscreen",
     "storage",
-    "tabs",
     "sidePanel",
     "scripting"
   ],
-  "version": "0.5.8",
+  "version": "0.6.1",
   "side_panel": {
     "default_path": "sidepanel/sidepanel.html"
   },

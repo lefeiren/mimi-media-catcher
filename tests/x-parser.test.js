@@ -141,3 +141,60 @@ test('rejects untrusted X response origins and media hosts', async () => {
   const unsafeVideo = { ...video, video_info: { variants: [{ content_type: 'video/mp4', url: 'https://evil.example/video.mp4' }] } };
   assert.equal((await capture({ tweet: { ...tweet, media_entities2: [unsafeVideo] } })).items.length, 0);
 });
+
+function versionedTweet(tag) {
+  const media = structuredClone(video);
+  for (const v of media.video_info.variants) v.url += '?sig=' + tag;
+  return { rest_id: id, media_entities2: [media, { ...media, media_key: 'video2' }] };
+}
+
+test('X replaces equal quality stale signatures and rejects disallowed variants before selecting', async () => {
+  const next = versionedTweet('current');
+  next.media_entities2[0].video_info.variants.push({
+    url: 'https://example.org/1920x1080/unsafe.mp4', content_type: 'video/mp4', bitrate: 9000000
+  });
+  const payload = await captureSequence([versionedTweet('previous'), next]);
+  assert.equal(payload.items.length, 2);
+  for (const it of payload.items) {
+    assert.equal(it.videos.length, 3);
+    assert.ok(it.videos.every(q => q.url.endsWith('?sig=current')));
+  }
+});
+
+test('X ignores non-target JSON before cloning and retains fresh URLs on out-of-order responses', async () => {
+  const pending = [], messages = [];
+  let clones = 0;
+  const ctx = {
+    URL, location: new URL('https://x.com/user'), history: { pushState() {}, replaceState() {} },
+    document: { readyState: 'complete', addEventListener() {} }, addEventListener() {},
+    setTimeout(fn) { fn(); }, clearTimeout() {}, setInterval() {},
+    postMessage(m) { messages.push(m); },
+    fetch() { return new Promise(resolve => pending.push(data => resolve({
+      headers: { get() { return 'application/json'; } },
+      clone() { clones++; return { json: async () => data }; }
+    }))); }
+  };
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(coreSource, ctx);
+  vm.runInContext(injectSource, ctx);
+  ctx.fetch('/i/api/graphql/old/TweetDetail');
+  ctx.fetch('/i/api/graphql/new/TweetDetail');
+  ctx.fetch('/unrelated');
+  pending[1](versionedTweet('current'));
+  pending[2]({});
+  await new Promise(resolve => setImmediate(resolve));
+  pending[0](versionedTweet('previous'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(clones, 2);
+  assert.equal(messages.at(-1).items.length, 2);
+  assert.ok(messages.at(-1).items.every(it => it.videos.every(q => q.url.endsWith('?sig=current'))));
+});
+
+test('X signature refresh also applies to videos without quality metadata', async () => {
+  const unknown = tag => ({ rest_id: id, media_entities2: [{ media_key: 'unknown', video_info: {
+    variants: [{ content_type: 'video/mp4', url: 'https://video.twimg.com/clip.mp4?sig=' + tag }]
+  } }] });
+  const payload = await captureSequence([unknown('old'), unknown('new')]);
+  assert.deepEqual(Array.from(payload.items[0].videos, v => v.url), ['https://video.twimg.com/clip.mp4?sig=new']);
+});

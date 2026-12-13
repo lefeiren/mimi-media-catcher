@@ -10,7 +10,7 @@
     x: ['video.twimg.com', 'pbs.twimg.com'],
     tiktok: ['tiktokcdn.com', 'tiktokcdn-us.com', 'tiktokcdn-eu.com', 'tiktokcdn-in.com', 'tiktokv.com', 'muscdn.com', 'byteoversea.com', 'bytefcdn-oversea.com', 'ibyteimg.com', 'ibytedtos.com'],
     xhs: ['xhscdn.com', 'xhscdn.net'],
-    youtube: ['googlevideo.com', 'ytimg.com', 'youtube.com']
+    youtube: ['i.ytimg.com']
   };
   function hostMatches(host, suffix) {
     host = String(host || '').toLowerCase().replace(/\.$/, '');
@@ -23,28 +23,40 @@
     }
     return null;
   }
+  function isSecureUrl(url) {
+    return url.protocol === 'https:' && !url.username && !url.password && !url.port;
+  }
+
   function isDouyinProfileUrl(raw) {
     try {
       const url = new URL(raw);
-      return siteFromHost(url.hostname) === 'douyin' && !url.searchParams.get('modal_id') && /^\/user\/[^/?#]+\/?$/.test(url.pathname);
+      return isSecureUrl(url) && siteFromHost(url.hostname) === 'douyin' &&
+        !url.searchParams.get('modal_id') &&
+        /^\/user\/[^/?#]+\/?$/.test(url.pathname);
     } catch (_) { return false; }
   }
+
   function isTikTokProfileUrl(raw) {
     try {
       const url = new URL(raw);
-      return siteFromHost(url.hostname) === 'tiktok' && /^\/@[^/?#]+\/?$/.test(url.pathname);
+      return isSecureUrl(url) && siteFromHost(url.hostname) === 'tiktok' && /^\/@[^/?#]+\/?$/.test(url.pathname);
     } catch (_) { return false; }
   }
+
   function isXhsProfileUrl(raw) {
     try {
       const url = new URL(raw);
-      return siteFromHost(url.hostname) === 'xhs' && /^\/user\/profile\/[^/?#]+\/?$/.test(url.pathname);
+      return isSecureUrl(url) && siteFromHost(url.hostname) === 'xhs' && /^\/user\/profile\/[^/?#]+\/?$/.test(url.pathname);
     } catch (_) { return false; }
   }
+
   function isAllowedMediaUrl(raw, site) {
     try {
       const url = new URL(raw);
-      if (url.protocol !== 'https:') return false;
+      if (!isSecureUrl(url)) return false;
+      // YouTube video transfers use the dedicated in-tab saver. Only thumbnails
+      // can reach the generic chrome.downloads path.
+      if (site === 'youtube') return url.hostname === 'i.ytimg.com' && /^\/vi\/[\w-]{11}\/hqdefault\.jpg$/.test(url.pathname) && !url.search && !url.hash;
       if (site === 'tiktok' && hostMatches(url.hostname, 'tiktok.com')) {
         const firstLabel = url.hostname.toLowerCase().split('.')[0];
         if (/^v\d+(?:-|$)/.test(firstLabel)) return true;
@@ -53,6 +65,7 @@
       return (MEDIA_HOSTS[site] || []).some(suffix => hostMatches(url.hostname, suffix));
     } catch (_) { return false; }
   }
+
   function sanitizeFilename(name) {
     return (name || 'video').replace(/[\\/:*?"<>|#\u0000-\u001f]/g, '_').replace(/\s+/g, ' ').trim().replace(/^\.+|\.+$/g, '').slice(0, 80) || 'video';
   }
@@ -70,38 +83,60 @@
       return fallback;
     } catch (_) { return fallback; }
   }
-  function resolutionFromUrl(raw) {
-    const match = String(raw || '').match(/(?:^|\/)(\d{2,5})x(\d{2,5})(?:\/|$)/);
-    return match ? { width: Number(match[1]), height: Number(match[2]) } : { width: 0, height: 0 };
+  function cleanMediaUrl(raw) {
+    if (!raw) return '';
+    return String(raw).replace('/playwm/', '/play/');
   }
-  function pickThreeQualities(input) {
+
+  function resolutionFromUrl(raw) {
+    const m = String(raw || '').match(/(?:^|\/)(\d{2,5})x(\d{2,5})(?:\/|$)/);
+    return m ? { width: Number(m[1]), height: Number(m[2]) } : { width: 0, height: 0 };
+  }
+
+  function pickThreeQualities(input, site) {
     const byKey = new Map();
     for (const raw of Array.isArray(input) ? input : []) {
       if (!raw || !/^https:\/\//i.test(String(raw.url || ''))) continue;
+      if (site && !isAllowedMediaUrl(raw.url, site)) continue;
       const parsed = resolutionFromUrl(raw.url);
-      const quality = {
-        url: String(raw.url).replace('/playwm/', '/play/'),
+      const q = {
+        url: cleanMediaUrl(raw.url),
         width: Number(raw.width) || parsed.width || 0,
         height: Number(raw.height) || parsed.height || 0,
         bitrate: Number(raw.bitrate || raw.bitRate) || 0,
         codec: String(raw.codec || ''),
         label: String(raw.label || '')
       };
-      const key = quality.width && quality.height ? quality.width + 'x' + quality.height : quality.bitrate ? 'b:' + Math.round(quality.bitrate / 1000) : 'u:' + quality.url;
+      const key = q.width && q.height
+        ? q.width + 'x' + q.height
+        : q.bitrate ? 'b:' + Math.round(q.bitrate / 1000) : 'u:' + q.url;
       const old = byKey.get(key);
-      if (!old || (/h264|avc/i.test(quality.codec) && !/h264|avc/i.test(old.codec)) || quality.bitrate > old.bitrate) byKey.set(key, quality);
+      // 同规格先比较兼容性，再比较码率。完全相同时取最新一份签名地址。
+      const avc = /h\.?264|avc/i;
+      const compatible = Number(avc.test(q.codec)) - Number(avc.test(old?.codec || ''));
+      if (!old || compatible > 0 || (compatible === 0 && q.bitrate >= old.bitrate)) byKey.set(key, q);
     }
-    const sorted = [...byKey.values()].sort((a, b) => b.width * b.height - a.width * a.height || b.bitrate - a.bitrate);
-    const chosen = sorted.length > 3 ? [sorted[0], sorted[Math.floor((sorted.length - 1) / 2)], sorted[sorted.length - 1]] : sorted;
+    const sorted = [...byKey.values()].sort((a, b) => {
+      const ap = a.width * a.height;
+      const bp = b.width * b.height;
+      return bp - ap || b.bitrate - a.bitrate;
+    });
+    let chosen = sorted;
+    if (sorted.length > 3) chosen = [sorted[0], sorted[Math.floor((sorted.length - 1) / 2)], sorted[sorted.length - 1]];
     const tiers = chosen.length === 1 ? ['原画'] : chosen.length === 2 ? ['高清', '流畅'] : ['高清', '标清', '流畅'];
-    return chosen.map((quality, index) => {
-      const edge = quality.width && quality.height ? Math.min(quality.width, quality.height) : (quality.height || quality.width);
-      const detail = edge ? edge + 'p' : quality.bitrate ? Math.round(quality.bitrate / 1000) + 'kbps' : '';
-      return Object.assign({}, quality, { tier: tiers[index], label: detail ? detail + ' · ' + tiers[index] : (quality.label || tiers[index]) });
+    return chosen.map((q, i) => {
+      // “p” 表示画面的短边像素：竖屏 1080×1920 也应显示为 1080p，而不是 1920p。
+      const edge = q.width && q.height ? Math.min(q.width, q.height) : (q.height || q.width);
+      const detail = edge ? edge + 'p' : q.bitrate ? Math.round(q.bitrate / 1000) + 'kbps' : '';
+      return Object.assign({}, q, {
+        tier: tiers[i],
+        label: detail ? detail + ' · ' + tiers[i] : (q.label || tiers[i])
+      });
     });
   }
+
   globalThis.MimiCore = Object.freeze({
-    VERSION: '0.5.8', hostMatches, siteFromHost, isDouyinProfileUrl, isTikTokProfileUrl, isXhsProfileUrl, isAllowedMediaUrl,
+    VERSION: '0.6.1', MAX_IMAGES: 200, hostMatches, siteFromHost, isDouyinProfileUrl, isTikTokProfileUrl, isXhsProfileUrl, isAllowedMediaUrl,
     sanitizeFilename, mediaExtension, resolutionFromUrl, pickThreeQualities
   });
 })();

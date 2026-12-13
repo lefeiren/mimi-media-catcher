@@ -5,7 +5,8 @@
 })(typeof globalThis !== 'undefined' ? globalThis : self, function () {
   'use strict';
 
-  const VERSION = '0.5.8';
+  const VERSION = '0.6.1';
+  const MAX_IMAGES = 200;
   const PAGE_HOSTS = {
     douyin: ['douyin.com'],
     x: ['x.com', 'twitter.com'],
@@ -26,7 +27,7 @@
       'ibyteimg.com', 'ibytedtos.com'
     ],
     xhs: ['xhscdn.com', 'xhscdn.net'],
-    youtube: ['googlevideo.com', 'ytimg.com', 'youtube.com']
+    youtube: ['i.ytimg.com']
   };
 
   function hostMatches(host, suffix) {
@@ -47,10 +48,14 @@
     catch (_) { return null; }
   }
 
+  function isSecureUrl(url) {
+    return url.protocol === 'https:' && !url.username && !url.password && !url.port;
+  }
+
   function isDouyinProfileUrl(raw) {
     try {
       const url = new URL(raw);
-      return siteFromHost(url.hostname) === 'douyin' &&
+      return isSecureUrl(url) && siteFromHost(url.hostname) === 'douyin' &&
         !url.searchParams.get('modal_id') &&
         /^\/user\/[^/?#]+\/?$/.test(url.pathname);
     } catch (_) { return false; }
@@ -59,21 +64,24 @@
   function isTikTokProfileUrl(raw) {
     try {
       const url = new URL(raw);
-      return siteFromHost(url.hostname) === 'tiktok' && /^\/@[^/?#]+\/?$/.test(url.pathname);
+      return isSecureUrl(url) && siteFromHost(url.hostname) === 'tiktok' && /^\/@[^/?#]+\/?$/.test(url.pathname);
     } catch (_) { return false; }
   }
 
   function isXhsProfileUrl(raw) {
     try {
       const url = new URL(raw);
-      return siteFromHost(url.hostname) === 'xhs' && /^\/user\/profile\/[^/?#]+\/?$/.test(url.pathname);
+      return isSecureUrl(url) && siteFromHost(url.hostname) === 'xhs' && /^\/user\/profile\/[^/?#]+\/?$/.test(url.pathname);
     } catch (_) { return false; }
   }
 
   function isAllowedMediaUrl(raw, site) {
     try {
       const url = new URL(raw);
-      if (url.protocol !== 'https:') return false;
+      if (!isSecureUrl(url)) return false;
+      // YouTube video transfers use the dedicated in-tab saver. Only thumbnails
+      // can reach the generic chrome.downloads path.
+      if (site === 'youtube') return url.hostname === 'i.ytimg.com' && /^\/vi\/[\w-]{11}\/hqdefault\.jpg$/.test(url.pathname) && !url.search && !url.hash;
       if (site === 'tiktok' && hostMatches(url.hostname, 'tiktok.com')) {
         const firstLabel = url.hostname.toLowerCase().split('.')[0];
         if (/^v\d+(?:-|$)/.test(firstLabel)) return true;
@@ -117,10 +125,11 @@
     return m ? { width: Number(m[1]), height: Number(m[2]) } : { width: 0, height: 0 };
   }
 
-  function pickThreeQualities(input) {
+  function pickThreeQualities(input, site) {
     const byKey = new Map();
     for (const raw of Array.isArray(input) ? input : []) {
       if (!raw || !/^https:\/\//i.test(String(raw.url || ''))) continue;
+      if (site && !isAllowedMediaUrl(raw.url, site)) continue;
       const parsed = resolutionFromUrl(raw.url);
       const q = {
         url: cleanMediaUrl(raw.url),
@@ -134,9 +143,10 @@
         ? q.width + 'x' + q.height
         : q.bitrate ? 'b:' + Math.round(q.bitrate / 1000) : 'u:' + q.url;
       const old = byKey.get(key);
-      if (!old || (/h264|avc/i.test(q.codec) && !/h264|avc/i.test(old.codec)) || q.bitrate > old.bitrate) {
-        byKey.set(key, q);
-      }
+      // 同规格先比较兼容性，再比较码率。完全相同时取最新一份签名地址。
+      const avc = /h\.?264|avc/i;
+      const compatible = Number(avc.test(q.codec)) - Number(avc.test(old?.codec || ''));
+      if (!old || compatible > 0 || (compatible === 0 && q.bitrate >= old.bitrate)) byKey.set(key, q);
     }
     const sorted = [...byKey.values()].sort((a, b) => {
       const ap = a.width * a.height;
@@ -158,24 +168,33 @@
   }
 
   function extractContentId(raw, site) {
-    const value = String(raw || '');
-    let m = null;
-    if (site === 'douyin') {
-      m = value.match(/[?&]modal_id=(\d+)/) || value.match(/\/(?:video|note)\/(\d+)/);
-    } else if (site === 'x') {
-      m = value.match(/\/status\/(\d+)/);
-    } else if (site === 'tiktok') {
-      m = value.match(/\/(?:video|photo)\/(\d+)/);
-    } else if (site === 'youtube') {
-      m = value.match(/[?&]v=([\w-]+)/) || value.match(/youtu\.be\/([\w-]+)/);
-    } else if (site === 'xhs') {
-      m = value.match(/\/(?:explore|discovery\/item)\/([\w-]+)/);
-    }
-    return m ? m[1] : '';
+    try {
+      const u = new URL(raw);
+      if (!isSecureUrl(u) || siteFromHost(u.hostname) !== site) return '';
+      if (site === 'douyin') {
+        const id = u.pathname.match(/^\/(?:video|note)\/(\d+)\/?$/)?.[1] || '';
+        const modal = u.searchParams.getAll('modal_id');
+        if (!modal.length) return id;
+        if (modal.length !== 1 || !/^\d+$/.test(modal[0]) || (id && id !== modal[0])) return '';
+        return modal[0];
+      }
+      if (site === 'tiktok') return u.pathname.match(/^\/@[^/]+\/(?:video|photo)\/(\d+)\/?$/)?.[1] || '';
+      if (site === 'xhs') return u.pathname.match(/^\/(?:explore|discovery\/item)\/([\w-]+)\/?$/)?.[1] || '';
+      if (site === 'x') return u.pathname.match(/\/status\/(\d+)(?:\/|$)/)?.[1] || '';
+      if (site === 'youtube') {
+        if (u.hostname === 'youtu.be') return u.pathname.match(/^\/([\w-]{11})\/?$/)?.[1] || '';
+        if (!['www.youtube.com', 'm.youtube.com', 'youtube.com'].includes(u.hostname)) return '';
+        const ids = u.searchParams.getAll('v');
+        if (u.pathname === '/watch') return ids.length === 1 && /^[\w-]{11}$/.test(ids[0]) ? ids[0] : '';
+        return u.pathname.match(/^\/(?:shorts|live|embed)\/([\w-]{11})\/?$/)?.[1] || '';
+      }
+    } catch (_) {}
+    return '';
   }
 
   return {
     VERSION,
+    MAX_IMAGES,
     PAGE_HOSTS,
     MEDIA_HOSTS,
     hostMatches,

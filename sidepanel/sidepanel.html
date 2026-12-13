@@ -11,7 +11,7 @@
   .sp-hero .mini:hover { background: rgba(255,255,255,.3); color: #fff; border-color: #fff; }
   .sp-toolbar { padding: 10px 12px 0; }
   #sp-list { padding: 0 12px; }
-  #sp-progress { padding: 0 12px; }
+  .page-nav { margin: 0 12px; }
   .hint { padding: 0 12px 12px; }
 </style>
 </head>
@@ -27,11 +27,27 @@
   <label class="selall"><input type="checkbox" id="sp-sel-all"> 全选 <span id="sp-count" class="muted"></span></label>
   <button id="sp-dl" class="primary" disabled>下载选中</button>
 </div>
-<div id="sp-progress" class="progress"></div>
+<div id="job-panel" hidden>
+  <div id="job-summary" role="status"></div>
+  <div id="job-error" role="alert"></div>
+  <button id="job-retry" class="mini" hidden>重试失败项</button>
+  <button id="job-refresh" class="mini" hidden>核对下载结果</button>
+  <details id="job-detail" hidden>
+    <summary>最近一次下载记录</summary>
+    <div id="job-results"></div>
+    <button id="job-more" class="mini" hidden>查看更多记录</button>
+  </details>
+</div>
+  <div id="sp-nav" class="page-nav" hidden>
+    <button id="sp-prev" class="mini">上一页</button>
+    <span>全选会勾选所有页的作品</span>
+    <button id="sp-next" class="mini">下一页</button>
+  </div>
 <div id="sp-list" class="list" style="margin-top:8px;"><div class="empty">正在识别当前页面的作品…</div></div>
-<div class="hint">批量下载只在抖音、TikTok 或小红书创作者主页开放。图文作品会下载其中全部图片。</div>
+<div class="hint">批量下载只在抖音、TikTok 或小红书创作者主页开放。每个图集最多识别 200 张，单批最多 2,000 项。</div>
 <div id="sp-ver" style="font-size:11px;color:#999;text-align:center;padding:6px;"></div>
 <script src="../shared/core.js"></script>
+<script src="../shared/download-ui.js"></script>
 <script src="sidepanel.js"></script>
 </body>
 </html>

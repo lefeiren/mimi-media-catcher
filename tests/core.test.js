@@ -92,3 +92,37 @@ test('keeps the media file extension when it is known', () => {
   assert.equal(Core.mediaExtension('https://sns-webpic-qc.xhscdn.com/note/file!nd_dft_wlteh_webp_3', 'image'), '.webp');
   assert.equal(Core.mediaExtension('https://cdn.test/no-extension', 'image'), '.jpg');
 });
+
+test('both worlds filter unsafe candidates before tier selection and choose AVC independently of input order', () => {
+  const isolated = {};
+  require('node:vm').runInNewContext(require('node:fs').readFileSync(require.resolve('../shared/core-isolated.js'), 'utf8'), Object.assign(isolated, { URL }));
+  for (const core of [Core, isolated.MimiCore]) {
+    assert.equal(core.MAX_IMAGES, 200);
+    const a = { width: 1280, height: 720, url: 'https://v3.douyinvod.com/a.mp4', codec: 'h264', bitrate: 1000 };
+    const b = { ...a, url: 'https://v3.douyinvod.com/b.mp4', codec: 'hevc', bitrate: 2000 };
+    const invalid = { ...a, url: 'https://example.org/bad.mp4', bitrate: 3000 };
+    for (const choices of [[a, b, invalid], [invalid, b, a]]) {
+      assert.equal(core.pickThreeQualities(choices, 'douyin')[0].url, a.url);
+    }
+    for (const url of ['https://u@v3.douyinvod.com/x', 'https://v3.douyinvod.com:8443/x']) {
+      assert.equal(core.isAllowedMediaUrl(url, 'douyin'), false);
+    }
+    assert.equal(core.isDouyinProfileUrl('http://www.douyin.com/user/self'), false);
+    assert.equal(core.isTikTokProfileUrl('https://www.tiktok.com:8443/@creator'), false);
+    assert.equal(core.isXhsProfileUrl('https://test@www.xiaohongshu.com/user/profile/creator'), false);
+  }
+});
+
+test('exact work IDs are bound to HTTPS platform paths and unambiguous modal IDs', () => {
+  assert.equal(Core.extractContentId('https://www.douyin.com/jingxuan?modal_id=100000001', 'douyin'), '100000001');
+  for (const [site, url] of [
+    ['douyin', 'https://www.douyin.com/?modal_id=100000001&modal_id=100000002'],
+    ['douyin', 'https://www.douyin.com/?next=/video/100000001'],
+    ['douyin', 'https://www.douyin.com/video/100000001?modal_id=100000002'],
+    ['tiktok', 'https://bad.test/@creator/video/100000001'],
+    ['tiktok', 'https://user@www.tiktok.com/@creator/photo/100000001'],
+    ['xhs', 'https://www.xiaohongshu.com:4433/explore/current1'],
+    ['xhs', 'http://www.xiaohongshu.com/explore/current1'],
+    ['xhs', 'https://www.xiaohongshu.com/?redirect=/explore/current1']
+  ]) assert.equal(Core.extractContentId(url, site), '', url);
+});

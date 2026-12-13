@@ -64,3 +64,13 @@ textarea:focus { outline: none; border-color: #6d5cff; }
 .card .head input { margin-top: 2px; width: 15px; height: 15px; flex-shrink: 0; accent-color: #6d5cff; }
 .card .title { font-weight: 600; word-break: break-all; flex: 1; }
 .dl.done { border-color: #0a9d6c; color: #0a9d6c; }
+.page-nav:not([hidden]) { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 10px; font-size: 11px; color: #57576e; }
+.mini:disabled, .dl:disabled { cursor: not-allowed; opacity: .65; }
+#job-panel { margin: 10px 12px 0; background: white; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; font-size: 12px; line-height: 1.6; }
+#job-error { color: #a22945; }
+#job-panel button { margin: 4px 4px 0 0; }
+#job-detail { margin-top: 3px; }
+#job-detail summary { cursor: pointer; color: #6153b5; }
+#job-results { max-height: 148px; overflow-y: auto; }
+.card .head > div { flex: 1; min-width: 0; }
+.job-warning { color: #874213; overflow-wrap: anywhere; }

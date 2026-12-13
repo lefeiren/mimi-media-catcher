@@ -8,7 +8,7 @@
   const RESCAN = '__mimi_rescan_v2__';
   const host = location.hostname.toLowerCase();
   const site = Core.siteFromHost(host);
-  if (!site) return;
+  if (!site || site === 'youtube') return;
 
   const SITE_NAME = { douyin: '抖音', x: 'X', tiktok: 'TikTok', xhs: '小红书', youtube: 'YouTube' };
   const catalog = new Map();
@@ -19,13 +19,18 @@
   let scopeStartedAt = typeof performance !== 'undefined' && performance.now ? performance.now() : 0;
   let lastUrl = location.href;
   let publishTimer = 0;
+  let requestSerial = 0;
+  const maxCatalog = 600;
+  const noteMedia = new WeakMap();
 
   function scopeForPage(raw) {
     let url;
     try { url = new URL(raw); } catch (_) { return site + ':unknown'; }
     if (site === 'douyin') {
-      const modal = url.searchParams.get('modal_id');
-      if (modal) return 'douyin:modal:' + modal;
+      if (url.searchParams.has('modal_id')) {
+        const modal = Core.extractContentId(raw, site);
+        return modal ? 'douyin:modal:' + modal : 'douyin:invalid';
+      }
       let m = url.pathname.match(/\/(?:video|note)\/(\d+)/);
       if (m) return 'douyin:video:' + m[1];
       m = url.pathname.match(/\/user\/([^/?#]+)/);
@@ -79,14 +84,10 @@
     const list = typeof addr === 'string'
       ? [addr]
       : Array.isArray(addr) ? addr : (addr.url_list || addr.urlList || addr.UrlList || addr.urls || addr.url || addr.src || []);
-    return (Array.isArray(list) ? list : [list])
+    return (Array.isArray(list) ? list.slice(0, 32) : [list])
       .map(x => typeof x === 'string' ? x : (x && (x.url || x.src)) || '')
       .filter(x => /^https?:\/\//i.test(x))
       .map(Core.cleanMediaUrl);
-  }
-
-  function firstUrl(addr) {
-    return urlsFromAddress(addr)[0] || '';
   }
 
   function firstAllowedUrl(...addresses) {
@@ -114,27 +115,61 @@
     return first ? site + ':url:' + first : '';
   }
 
-  function rememberItem(raw, scope, source) {
+  // 图集只有在结构化列表与已知总数相符时才可直接提交。DOM 和主页预览可能只显示首图。
+  function galleryInfo(entries, images, declared, preview = false) {
+    if (!entries.length) return {};
+    const total = Number(declared);
+    const imageCount = Math.max(entries.length, Number.isSafeInteger(total) ? total : 0);
+    return {
+      mediaType: 'image',
+      imageCount: preview && !total ? undefined : imageCount,
+      imagesComplete: !preview && images.length === imageCount ? true : undefined
+    };
+  }
+
+  function mergeGallery(previous, next) {
+    if (next.imagesComplete && next.images.length >= (previous.imageCount || 0)) return;
+    const imageCount = Math.max(previous.imageCount || 0, next.imageCount || 0) || undefined;
+    if (previous.imagesComplete && previous.images.length >= (imageCount || 0)) {
+      next.images = previous.images;
+      next.imagesComplete = true;
+    } else if (!next.images.length || (previous.images.length > next.images.length && previous.imageCount)) {
+      next.images = previous.images;
+      next.imagesComplete = undefined;
+    } else if (!next.imageCount && !previous.imageCount) {
+      const byUrl = new Map(previous.images.map(image => [image.url, image]));
+      for (const image of next.images) byUrl.set(image.url, image);
+      next.images = Array.from(byUrl.values()).slice(0, Core.MAX_IMAGES);
+    } else {
+      next.imagesComplete = undefined;
+    }
+    next.imageCount = imageCount;
+  }
+
+  function rememberItem(raw, scope, source, serial = 0) {
     if (!raw) return null;
-    const videos = Core.pickThreeQualities(raw.videos || []).filter(v => Core.isAllowedMediaUrl(v.url, site));
+    if (scope === 'douyin:invalid') return null;
+    const target = detailIdFromScope(scope);
+    if (target && raw.id !== target && raw.tweetId !== target) return null;
+    const videos = Core.pickThreeQualities(raw.videos, site);
     const imageUrls = new Set();
-    const images = (raw.images || []).filter(image => {
+    const images = (raw.images || []).slice(0, Core.MAX_IMAGES).filter(image => {
       if (!image || !Core.isAllowedMediaUrl(image.url, site) || imageUrls.has(image.url)) return false;
       imageUrls.add(image.url);
       return true;
-    }).slice(0, 50).map((image, index) => ({
+    }).map((image, index) => ({
       url: image.url,
       width: Number(image.width) || 0,
       height: Number(image.height) || 0,
       label: safeText(image.label, '图片 ' + (index + 1))
     }));
     let pageUrl = '';
-    try {
-      const candidate = new URL(raw.pageUrl || '', location.origin);
-      if (['xhs', 'tiktok'].includes(site) && Core.siteFromUrl(candidate.href) === site && Core.extractContentId(candidate.href, site) === String(raw.id || '')) {
-        pageUrl = candidate.href;
-      }
-    } catch (_) {}
+    if (raw.id && raw.pageUrl && ['xhs', 'tiktok'].includes(site)) {
+      try {
+        const candidate = new URL(raw.pageUrl, location.origin);
+        if (Core.extractContentId(candidate.href, site) === String(raw.id)) pageUrl = candidate.href;
+      } catch (_) {}
+    }
     const deferredProfileItem = /^(?:xhs|tiktok):user:/.test(scope) && !!pageUrl;
     if (!videos.length && !images.length && !deferredProfileItem) return null;
     const audios = (raw.audios || []).filter(a => a && Core.isAllowedMediaUrl(a.url, site)).slice(0, 3);
@@ -149,6 +184,9 @@
       thumb: Core.isAllowedMediaUrl(raw.thumb, site) ? raw.thumb : (images[0] && images[0].url || ''),
       videos,
       images,
+      imageCount: raw.imageCount,
+      imagesComplete: raw.imagesComplete && raw.imageCount === images.length ? true : undefined,
+      mediaType: raw.mediaType || (images.length ? 'image' : videos.length ? 'video' : undefined),
       audios,
       pageUrl,
       source: source || raw.source || 'feed'
@@ -156,6 +194,11 @@
     const key = itemKey(normalized);
     if (!key) return null;
     const old = catalog.get(key);
+    if (site === 'x') {
+      // 完成顺序可能与请求顺序相反，旧请求不能覆盖已刷新的签名。
+      if (old && old.serial > serial) return old;
+      normalized.serial = serial;
+    }
     if (old) {
       normalized.title = old.title.length > normalized.title.length ? old.title : normalized.title;
       normalized.author = normalized.author || old.author;
@@ -163,41 +206,45 @@
       normalized.thumb = normalized.thumb || old.thumb;
       const hasStructuredXhsVideo = site === 'xhs' && normalized.source === 'detail' &&
         normalized.videos.some(video => video.width || video.height || video.bitrate);
-      const previousVideos = hasStructuredXhsVideo
-        ? old.videos.filter(video => video.width || video.height || video.bitrate)
-        : old.videos;
+      let previousVideos = old.videos;
+      if (hasStructuredXhsVideo) previousVideos = old.videos.filter(video => video.width || video.height || video.bitrate);
+      if (site === 'x') {
+        // 无分辨率、码率的变体也会换签。路径相同时只保留更新后的地址。
+        const updated = new Set(normalized.videos.map(v => v.url.split(/[?#]/, 1)[0]));
+        previousVideos = old.videos.filter(v => !updated.has(v.url.split(/[?#]/, 1)[0]));
+      }
       // 详情状态异步到达后，用真实清晰度替换早期 resource timing 兜底，
       // 否则菜单会残留一个没有分辨率的“当前视频”。
       normalized.videos = Core.pickThreeQualities(previousVideos.concat(normalized.videos));
-      const mergedImages = (old.images || []).concat(normalized.images);
-      normalized.images = mergedImages.filter((image, index) => mergedImages.findIndex(candidate => candidate.url === image.url) === index).slice(0, 50);
+      mergeGallery(old, normalized);
+      normalized.mediaType = raw.mediaType || old.mediaType || normalized.mediaType;
+      if (normalized.mediaType === 'image') normalized.videos = [];
+      if (normalized.mediaType === 'video') {
+        normalized.images = [];
+        normalized.imageCount = normalized.imagesComplete = undefined;
+      }
       normalized.audios = normalized.audios.length ? normalized.audios : old.audios;
       normalized.pageUrl = normalized.pageUrl || old.pageUrl || '';
-      normalized.source = old.source === 'detail' || normalized.source === 'detail' ? 'detail' : 'feed';
-      normalized.scopes = old.scopes;
-    } else {
-      normalized.scopes = new Set();
+      if (!target && old.source === 'detail' && old.scope === scope) normalized.source = 'detail';
     }
-    normalized.scopes.add(scope);
-    // X timelines can stay open for hours: refresh recency when an item is seen again.
-    if (site === 'x' && old) catalog.delete(key);
+    normalized.scope = scope;
+    if (old) catalog.delete(key);
     catalog.set(key, normalized);
     let order = scopeOrder.get(scope);
     if (!order) { order = []; scopeOrder.set(scope, order); }
-    if (site === 'x') {
-      const index = order.indexOf(key);
-      if (index >= 0) order.splice(index, 1);
+    const index = order.indexOf(key);
+    if (index < 0) order.push(key);
+    else if (!scope.includes(':user:') && (site === 'x' || normalized.source === 'detail')) {
+      order.splice(index, 1);
       order.push(key);
-    } else if (!order.includes(key)) {
-      if (normalized.source === 'detail') order.unshift(key);
-      else order.push(key);
     }
-    while (catalog.size > 600) {
+    while (catalog.size > maxCatalog) {
       const oldest = catalog.keys().next().value;
       catalog.delete(oldest);
-      for (const ids of scopeOrder.values()) {
+      for (const [name, ids] of scopeOrder) {
         const ix = ids.indexOf(oldest);
         if (ix >= 0) ids.splice(ix, 1);
+        if (!ids.length) scopeOrder.delete(name);
       }
     }
     queuePublish();
@@ -219,6 +266,9 @@
       thumb: item.thumb,
       videos: item.videos,
       images: item.images,
+      imageCount: item.imageCount,
+      imagesComplete: item.imagesComplete,
+      mediaType: item.mediaType,
       audios: item.audios,
       pageUrl: item.pageUrl,
       source: forceDetail ? 'detail' : item.source
@@ -229,8 +279,7 @@
     const detailId = detailIdFromScope(currentScope);
     if (detailId) {
       const exact = [...catalog.values()].filter(item => item.id === detailId || item.tweetId === detailId);
-      if (exact.length) return exact.map(item => publicItem(item, true)).slice(0, 10);
-      if (site === 'x') return [];
+      return exact.slice(0, 10).map(item => publicItem(item, true));
     }
     const order = scopeOrder.get(currentScope) || [];
     let items = order.map(key => catalog.get(key)).filter(Boolean);
@@ -249,7 +298,7 @@
       const profileId = decodeURIComponent(xhsProfile[1]);
       items = items.filter(item => String(item.ownerId || '') === profileId);
     }
-    const visibleItems = site === 'x' ? items.slice(-200) : items.slice(0, 200);
+    const visibleItems = douyinProfile || tiktokProfile || xhsProfile ? items : items.slice(-200);
     return visibleItems.map(item => publicItem(item, false));
   }
 
@@ -301,7 +350,8 @@
       const height = Number(addr.height || (meta && meta.height) || video.height) || 0;
       const bitrate = Number((meta && (meta.bit_rate || meta.bitRate)) || addr.data_size || 0);
       const codec = String((meta && (meta.gear_name || meta.gearName || meta.format)) || addr.format || '');
-      for (const url of urlsFromAddress(addr).slice(0, 1)) out.push({ url, width, height, bitrate, codec });
+      const url = firstAllowedUrl(addr);
+      if (url) out.push({ url, width, height, bitrate, codec });
     }
     addAddress(video.play_addr_h264 || video.playAddrH264, { format: 'h264' });
     addAddress(video.play_addr || video.playAddr, { format: 'h264' });
@@ -315,13 +365,8 @@
     return Core.pickThreeQualities(out);
   }
 
-  function douyinImages(raw) {
-    const post = raw.image_post_info || raw.imagePostInfo || {};
-    const entries = []
-      .concat(raw.images || [])
-      .concat(raw.image_list || raw.imageList || [])
-      .concat(post.images || post.image_list || post.imageList || []);
-    return entries.map((entry, index) => {
+  function douyinImages(entries) {
+    return entries.slice(0, Core.MAX_IMAGES).map((entry, index) => {
       if (!entry || typeof entry !== 'object') return null;
       const address = entry.display_image || entry.displayImage || entry.origin_image || entry.originImage ||
         entry.image_url || entry.imageUrl || entry.imageURL || entry.download_url_list || entry.downloadUrlList || entry;
@@ -340,7 +385,10 @@
     if (!raw || typeof raw !== 'object') return null;
     const id = String(raw.aweme_id || raw.awemeId || raw.id || '');
     if (!/^\d{8,}$/.test(id)) return null;
-    const images = douyinImages(raw);
+    const post = raw.image_post_info || raw.imagePostInfo || {};
+    const entries = [post.images, post.image_list, post.imageList, raw.images, raw.image_list, raw.imageList]
+      .filter(Array.isArray).sort((a, b) => b.length - a.length)[0] || [];
+    const images = douyinImages(entries);
     const videos = !images.length && raw.video ? douyinQualities(raw.video) : [];
     if (!videos.length && !images.length) return null;
     const cover = raw.video
@@ -350,6 +398,7 @@
     const audio = firstAllowedUrl(music.play_url || music.playUrl);
     return {
       id,
+      ...galleryInfo(entries, images, post.image_count || post.imageCount || raw.image_count || raw.imageCount),
       title: raw.desc || raw.preview_title || (images.length ? '抖音图文' : '抖音视频'),
       author: raw.author && (raw.author.nickname || raw.author.unique_id || raw.author.uniqueId),
       ownerId: raw.author && String(raw.author.sec_uid || raw.author.secUid || raw.author.uid || ''),
@@ -438,7 +487,7 @@
           const res = Core.resolutionFromUrl(v.url);
           return { url: v.url, width: res.width, height: res.height, bitrate: Number(v.bitrate) || 0, codec: 'h264' };
         });
-      const videos = Core.pickThreeQualities(candidates);
+      const videos = Core.pickThreeQualities(candidates, site);
       if (!videos.length) return;
       out.push({
         id: tweetId + ':' + String(entry.id_str || entry.media_key || index),
@@ -491,7 +540,8 @@
       const height = Number(addr.Height || addr.height || (meta && (meta.Height || meta.height)) || video.height) || 0;
       const bitrate = Number((meta && (meta.Bitrate || meta.bitrate || meta.bit_rate || meta.bitRate)) || addr.DataSize || addr.data_size || 0);
       const codec = String((meta && (meta.CodecType || meta.codecType || meta.codec_type || meta.GearName || meta.gearName || meta.gear_name || meta.Format || meta.format)) || addr.Format || addr.format || '');
-      for (const url of urlsFromAddress(addr).slice(0, 1)) out.push({ url, width, height, bitrate, codec });
+      const url = firstAllowedUrl(addr);
+      if (url) out.push({ url, width, height, bitrate, codec });
     }
     const bitrateInfo = video.bitrateInfo || video.bit_rate || video.bitRate || [];
     for (const info of bitrateInfo) {
@@ -507,10 +557,8 @@
     return Core.pickThreeQualities(out);
   }
 
-  function tiktokImages(raw) {
-    const post = raw.imagePost || raw.image_post_info || raw.imagePostInfo || {};
-    const entries = post.images || post.image_list || post.imageList || raw.images || [];
-    return (Array.isArray(entries) ? entries : []).map((entry, index) => {
+  function tiktokImages(entries) {
+    return entries.slice(0, Core.MAX_IMAGES).map((entry, index) => {
       if (!entry || typeof entry !== 'object') return null;
       const address = entry.imageURL || entry.imageUrl || entry.image_url || entry.displayImage || entry.display_image ||
         entry.ownerWatermarkImage || entry.owner_watermark_image || entry;
@@ -529,7 +577,9 @@
     if (!raw || typeof raw !== 'object') return null;
     const id = String(raw.id || raw.aweme_id || raw.awemeId || '');
     if (!/^\d{8,}$/.test(id)) return null;
-    const images = tiktokImages(raw);
+    const imagePost = raw.imagePost || raw.image_post_info || raw.imagePostInfo || {};
+    const entries = [imagePost.images, imagePost.image_list, imagePost.imageList, raw.images].find(list => Array.isArray(list) && list.length) || [];
+    const images = tiktokImages(entries);
     const videos = !images.length && raw.video ? tiktokQualities(raw.video) : [];
     if (!videos.length && !images.length) return null;
     const author = raw.author || {};
@@ -539,7 +589,6 @@
     const authorName = typeof author === 'string'
       ? author
       : (author.nickname || author.uniqueId || author.unique_id || '');
-    const imagePost = raw.imagePost || raw.image_post_info || raw.imagePostInfo || {};
     const cover = raw.video
       ? firstAllowedUrl(raw.video.cover, raw.video.originCover || raw.video.origin_cover, raw.video.dynamicCover || raw.video.dynamic_cover)
       : firstAllowedUrl(imagePost.cover && (imagePost.cover.imageURL || imagePost.cover.image_url || imagePost.cover), images[0] && images[0].url);
@@ -547,6 +596,7 @@
     const audio = firstAllowedUrl(music.playUrl || music.play_url || music.playAddr || music.play_addr);
     return {
       id,
+      ...galleryInfo(entries, images, imagePost.imageCount || imagePost.image_count || raw.imageCount),
       title: imagePost.title || raw.desc || raw.title || (images.length ? 'TikTok 图文' : 'TikTok 视频'),
       author: authorName,
       ownerId,
@@ -561,7 +611,7 @@
     const out = [];
     const ids = new Set();
     const add = value => {
-      for (const raw of (Array.isArray(value) ? value.slice(0, 200) : [value])) {
+      for (const raw of (Array.isArray(value) ? value.slice(-maxCatalog) : [value])) {
         const item = tiktokItem(raw);
         if (item && !ids.has(item.id)) { ids.add(item.id); out.push(item); }
       }
@@ -573,7 +623,7 @@
       add(value.itemInfo && value.itemInfo.itemStruct);
       add(value.itemList || value.item_list || value.aweme_list);
       add(value.item || value.aweme || value.awemeInfo);
-      if (value.ItemModule) add(Object.values(value.ItemModule).slice(0, 200));
+      if (value.ItemModule) add(Object.values(value.ItemModule));
     };
     read(root);
     if (root && typeof root === 'object') {
@@ -612,7 +662,7 @@
     }
     scanDomVideos();
     if (profile) {
-      for (const link of Array.from(document.querySelectorAll('a[href*="/video/"],a[href*="/photo/"]')).slice(0, 200)) {
+      for (const link of Array.from(document.querySelectorAll('a[href*="/video/"],a[href*="/photo/"]')).slice(-maxCatalog)) {
         try {
           const url = new URL(link.getAttribute('href'), location.origin);
           const match = url.pathname.match(/^\/@([^/]+)\/(?:video|photo)\/(\d+)\/?$/);
@@ -648,9 +698,8 @@
     );
   }
 
-  function xhsImages(raw) {
-    const entries = raw && (raw.imageList || raw.image_list || raw.images) || [];
-    return (Array.isArray(entries) ? entries : []).map((entry, index) => {
+  function xhsImages(entries) {
+    return entries.slice(0, Core.MAX_IMAGES).map((entry, index) => {
       const url = xhsImageUrl(entry);
       if (!url) return null;
       const info = Array.isArray(entry.infoList || entry.info_list) ? (entry.infoList || entry.info_list)[0] || {} : {};
@@ -701,7 +750,7 @@
     return Core.pickThreeQualities(out);
   }
 
-  function xhsItem(raw) {
+  function xhsItem(raw, confirmedId) {
     if (!raw || typeof raw !== 'object') return null;
     const wrapper = raw;
     const nested = raw.noteCard || raw.note_card;
@@ -716,10 +765,11 @@
     }
     const id = String(raw.noteId || raw.note_id || raw.id || '');
     if (!/^[\w-]{8,100}$/.test(id)) return null;
-    const videos = xhsQualities(raw.video);
     const type = String(raw.type || raw.noteType || raw.note_type || '').toLowerCase();
-    const isVideo = /video/.test(type) || (videos.length > 0 && !/(?:normal|image)/.test(type));
-    const imageCandidates = xhsImages(raw);
+    const videos = /normal|image/.test(type) ? [] : xhsQualities(raw.video);
+    const isVideo = /video/.test(type) || videos.length > 0;
+    const entries = [raw.imageList, raw.image_list, raw.images].find(list => Array.isArray(list) && list.length) || [];
+    const imageCandidates = xhsImages(entries);
     const images = isVideo ? [] : imageCandidates;
     const user = raw.user || raw.author || {};
     const cover = firstAllowedUrl(
@@ -736,6 +786,8 @@
     }
     return {
       id,
+      ...(!isVideo && galleryInfo(entries, images, raw.imageCount || raw.image_count, !!nested && id !== confirmedId)),
+      mediaType: isVideo ? 'video' : images.length || /normal|image/.test(type) ? 'image' : undefined,
       title: raw.title || raw.displayTitle || raw.display_title || raw.desc || (isVideo ? '小红书视频' : '小红书图文'),
       author: user.nickname || user.nickName || user.nick_name || user.name || '',
       ownerId: String(user.userId || user.user_id || user.id || raw.userId || raw.user_id || ''),
@@ -747,7 +799,7 @@
     };
   }
 
-  function collectXhs(root) {
+  function collectXhs(root, confirmedId) {
     const out = [];
     const byId = new Map();
     const seen = new Set();
@@ -756,7 +808,7 @@
       if (!value || typeof value !== 'object' || depth > 18 || nodes++ > 16000 || seen.has(value)) return;
       seen.add(value);
       if (!Array.isArray(value)) {
-        const item = xhsItem(value);
+        const item = xhsItem(value, confirmedId);
         if (item) {
           const old = byId.get(item.id);
           if (!old) {
@@ -767,9 +819,12 @@
             old.author = old.author || item.author;
             old.ownerId = old.ownerId || item.ownerId;
             old.thumb = old.thumb || item.thumb;
-            old.videos = Core.pickThreeQualities((old.videos || []).concat(item.videos || []));
-            const mergedImages = (old.images || []).concat(item.images || []);
-            old.images = mergedImages.filter((image, index) => mergedImages.findIndex(candidate => candidate.url === image.url) === index).slice(0, 50);
+            mergeGallery(old, item);
+            old.mediaType = item.mediaType || old.mediaType;
+            old.videos = old.mediaType === 'image' ? [] : Core.pickThreeQualities(old.videos.concat(item.videos));
+            old.images = old.mediaType === 'video' ? [] : item.images;
+            old.imagesComplete = item.imagesComplete;
+            old.imageCount = item.imageCount;
             if (!old.pageUrl.includes('xsec_token=') && item.pageUrl.includes('xsec_token=')) old.pageUrl = item.pageUrl;
           }
         }
@@ -810,6 +865,7 @@
     try {
       const source = detailIdFromScope(currentScope) ? 'detail' : 'feed';
       const roots = [];
+      const confirmed = new Set();
       const seen = new Set();
       const add = value => {
         if (!value || typeof value !== 'object' || seen.has(value)) return;
@@ -824,7 +880,10 @@
           try {
             // 真实页面的 state 非常大，从根节点深度遍历会在到达 note 前命中节点上限。
             // 详情页直接按路由 ID 取 noteDetailMap，也不会误拿推荐列表的作品。
-            add(state.note && state.note.noteDetailMap && state.note.noteDetailMap[detailId]);
+            const current = state.note && state.note.noteDetailMap && state.note.noteDetailMap[detailId];
+            add(current);
+            if (current) confirmed.add(current);
+            if (current?.note && (current.note.video || current.note.imageList?.length || current.note.image_list?.length)) continue;
           } catch (_) {}
         }
         // 各 store 分开解析，每个 store 独立使用节点上限，避免大型 global/feed 挤掉 note/user。
@@ -834,7 +893,10 @@
         // 保留对旧版/服务端直出数据的兼容，但真实大型状态有分 store 时不再重复扫根节点。
         if (roots.length === before) add(state);
       }
-      for (const root of roots) rememberMany(collectXhs(root), currentScope, source);
+      for (const root of roots) {
+        const id = confirmed.has(root) ? detailIdFromScope(currentScope) : '';
+        rememberMany(collectXhs(root, id), currentScope, source);
+      }
     } catch (_) { stats.errors++; }
   }
 
@@ -887,18 +949,34 @@
     } catch (_) { stats.errors++; }
   }
 
+  function currentNoteMedia(element, url, id) {
+    const owner = element.closest?.('[data-note-id]')?.getAttribute('data-note-id');
+    if (owner && owner !== id) return false;
+    const previous = noteMedia.get(element);
+    // 路由先变、DOM 后换源时，沿用的节点仍显示上一条，不能借用新的笔记 ID。
+    if (!owner && previous && previous.id !== id && previous.url === url) return false;
+    noteMedia.set(element, { id, url });
+    return true;
+  }
+
   function scanXhsDetailImages() {
     if (site !== 'xhs' || !document.documentElement) return;
     const detailId = detailIdFromScope(currentScope);
     if (!detailId) return;
     try {
       // 视频笔记的封面不能冒充图文原图。
-      if (document.querySelector && document.querySelector('#noteContainer video,.note-detail-mask video')) return;
+      if (document.querySelector?.('#noteContainer video,.note-detail-mask video')) return;
+      const structured = catalog.get(site + ':id:' + detailId);
+      if (structured?.mediaType === 'video' || structured?.imagesComplete) return;
+      const counter = document.querySelector?.('#noteContainer .fraction, .note-detail-mask .fraction, #noteContainer .swiper-pagination-fraction');
+      const total = Number(counter?.textContent?.match(/\d+\s*[／/]\s*(\d+)/)?.[1]);
       const seen = new Set();
       const images = [];
       const nodes = document.querySelectorAll('#noteContainer img,.note-detail-mask img');
       for (const image of nodes) {
+        if (images.length >= Core.MAX_IMAGES) break;
         const url = image.currentSrc || image.src || '';
+        if (!currentNoteMedia(image, url, detailId)) continue;
         const width = Number(image.naturalWidth || image.width) || 0;
         const height = Number(image.naturalHeight || image.height) || 0;
         if (!Core.isAllowedMediaUrl(url, 'xhs') || seen.has(url)) continue;
@@ -912,6 +990,8 @@
         rememberItem({
           id: detailId,
           title: document.title || '小红书图文',
+          mediaType: 'image',
+          imageCount: total || (nodes.length > Core.MAX_IMAGES ? nodes.length : undefined),
           thumb: images[0].url,
           images,
           videos: [],
@@ -929,7 +1009,12 @@
     try {
       // 状态数据已给出分辨率/码率时，不再混入无画质信息的播放线路。
       const structured = catalog.get(site + ':id:' + detailId);
-      if (structured && (structured.videos || []).some(video => video.width || video.height || video.bitrate)) return;
+      if (structured?.mediaType === 'image' || structured?.images.length ||
+          structured?.videos.some(video => video.width || video.height || video.bitrate)) return;
+      const player = document.querySelector?.('#noteContainer video,.note-detail-mask video');
+      if (!player) return;
+      const src = player.currentSrc || player.src || '';
+      if (!currentNoteMedia(player, src, detailId)) return;
       const entries = performance.getEntriesByType('resource').slice(-500);
       const candidates = [];
       for (const entry of entries) {
@@ -939,6 +1024,9 @@
         let parsed;
         try { parsed = new URL(url); } catch (_) { continue; }
         if (!/video/i.test(parsed.hostname) && !/(?:video|stream|\.mp4(?:$|[?!]))/i.test(parsed.pathname + parsed.search)) continue;
+        // 时间相近可能只是预加载其他笔记。要求播放地址、路径段或作品参数能和当前播放器对应。
+        if (url !== src && !parsed.pathname.split('/').includes(detailId) &&
+            !['note_id', 'noteId'].some(key => parsed.searchParams.get(key) === detailId)) continue;
         const resolution = Core.resolutionFromUrl(url);
         candidates.push({ url, width: resolution.width, height: resolution.height, bitrate: 0, label: '当前视频' });
       }
@@ -964,21 +1052,7 @@
     scanXhsPerformanceMedia();
   }
 
-  /* ---------------- 其他原有站点 ---------------- */
-
-  function extractYouTube() {
-    try {
-      const pr = window.ytInitialPlayerResponse;
-      if (!pr || !pr.streamingData) return;
-      const vd = pr.videoDetails || {};
-      const formats = (pr.streamingData.formats || []).filter(f => f.url).map(f => ({ url: f.url, width: f.width, height: f.height, bitrate: f.bitrate }));
-      const audios = (pr.streamingData.adaptiveFormats || []).filter(f => f.url && /^audio\//.test(f.mimeType || '')).slice(0, 3).map(f => ({ url: f.url, label: '音频 ' + Math.round((f.bitrate || 0) / 1000) + 'kbps' }));
-      const thumbs = vd.thumbnail && vd.thumbnail.thumbnails || [];
-      rememberItem({ id: vd.videoId || '', title: vd.title || document.title, thumb: thumbs.length ? thumbs[thumbs.length - 1].url : '', videos: formats, audios }, currentScope, 'detail');
-    } catch (_) { stats.errors++; }
-  }
-
-  function handleJson(json, requestUrl, scope) {
+  function handleJson(json, requestUrl, scope, serial) {
     try {
       let found = [];
       if (site === 'douyin') {
@@ -993,10 +1067,13 @@
       }
       else if (site === 'xhs') {
         if (!trustedXhsApi(requestUrl)) return;
-        found = collectXhs(json);
+        // A detail feed can return a nested note_card, just like a homepage preview.
+        // Treat only the card matching the open note on that endpoint as definitive.
+        const isDetailFeed = /\/(?:feed|note\/detail)\/?$/.test(new URL(requestUrl, location.origin).pathname);
+        found = collectXhs(json, isDetailFeed ? detailIdFromScope(scope) : '');
         // 博主主页列表常只给缩略图/预览流；批量时保留笔记链接再逐条解析，不把预览媒体冒充原文件。
         if (/(?:user_posted|user\/notes|note_list)/i.test(requestUrl)) {
-          found = found.map(item => Object.assign({}, item, { videos: [], images: [] }));
+          found = found.map(item => Object.assign({}, item, { videos: [], images: [], imagesComplete: undefined }));
         }
       }
       if (scope !== currentScope) {
@@ -1022,7 +1099,7 @@
       const detailId = detailIdFromScope(scope);
       for (const item of found) {
         const isDetail = !!detailId && (item.id === detailId || item.tweetId === detailId || String(item.id).startsWith(detailId + ':'));
-        rememberItem(item, scope, isDetail ? 'detail' : 'feed');
+        rememberItem(item, scope, isDetail ? 'detail' : 'feed', serial);
       }
     } catch (_) { stats.errors++; }
   }
@@ -1041,14 +1118,12 @@
         } catch (_) {}
         const requestScope = currentScope;
         const result = originalFetch.apply(this, args);
+        // 白名单先于 clone / 解析。站点已知接口仍兼容 text/plain 和无 Content-Type。
+        if (!trustedDataApi(requestUrl)) return result;
+        const serial = ++requestSerial;
         result.then(response => {
-          try {
-            const type = response.headers.get('content-type') || '';
-            // 小红书部分 JSON 接口会返回 text/plain 或不带 Content-Type。
-            // 只对已白名单的站点数据接口尝试 JSON，不读取其他响应。
-            if (!/json/i.test(type) && !trustedDataApi(requestUrl)) return;
-            response.clone().json().then(json => handleJson(json, requestUrl, requestScope)).catch(() => {});
-          } catch (_) {}
+          if (response.url && !trustedDataApi(response.url)) return;
+          return response.clone().json().then(json => handleJson(json, requestUrl, requestScope, serial));
         }).catch(() => {});
         return result;
       };
@@ -1062,16 +1137,22 @@
         return originalOpen.apply(this, arguments);
       };
       XMLHttpRequest.prototype.send = function () {
-        this.addEventListener('load', function () {
-          try {
-            const type = this.getResponseHeader('Content-Type') || '';
-            if (!/json/i.test(type) && !trustedDataApi(this.__mimi_v2_url)) return;
-            let json = null;
-            if (this.responseType === 'json') json = this.response;
-            else if (!this.responseType || this.responseType === 'text') json = JSON.parse(this.responseText);
-            if (json) handleJson(json, this.__mimi_v2_url, this.__mimi_v2_scope);
-          } catch (_) {}
-        });
+        const requestUrl = this.__mimi_v2_url;
+        const scope = this.__mimi_v2_scope;
+        if (trustedDataApi(requestUrl)) {
+          const serial = ++requestSerial;
+          const loaded = () => {
+            try {
+              if (this.responseURL && !trustedDataApi(this.responseURL)) return;
+              let json = null;
+              if (this.responseType === 'json') json = this.response;
+              else if (!this.responseType || this.responseType === 'text') json = JSON.parse(this.responseText);
+              if (json) handleJson(json, requestUrl, scope, serial);
+            } catch (_) {}
+          };
+          this.addEventListener('load', loaded, { once: true });
+          this.addEventListener('loadend', () => this.removeEventListener('load', loaded), { once: true });
+        }
         return originalSend.apply(this, arguments);
       };
     } catch (_) { stats.errors++; }
@@ -1080,6 +1161,7 @@
   function extractIdFromElement(element) {
     let node = element;
     for (let depth = 0; node && depth < 18; depth++, node = node.parentElement) {
+      if (node === document.body || node === document.documentElement) break;
       if (!node.getAttribute) continue;
       if (site === 'tiktok') {
         const playerId = String(node.id || '').match(/^xgwrapper-\d+-(\d{8,})$/);
@@ -1094,10 +1176,12 @@
         ? href.match(/\/(?:explore|discovery\/item)\/([\w-]+)/)
         : href.match(/\/(?:video|photo|note)\/(\d+)/);
       if (ownMatch) return ownMatch[1];
-      if (site === 'tiktok' && (node === document.body || node === document.documentElement)) break;
-      const link = node.querySelector && node.querySelector(site === 'xhs'
+      // 不从整页或含多个播放器的祖先容器里取第一条链接。
+      if (depth > 5 || !node.querySelectorAll) continue;
+      const links = node.querySelectorAll(site === 'xhs'
         ? 'a[href*="/explore/"],a[href*="/discovery/item/"]'
         : 'a[href*="/video/"],a[href*="/photo/"],a[href*="/note/"]');
+      const link = links.length === 1 && links[0];
       const match = link && (site === 'xhs'
         ? (link.getAttribute('href') || '').match(/\/(?:explore|discovery\/item)\/([\w-]+)/)
         : (link.getAttribute('href') || '').match(/\/(?:video|photo|note)\/(\d+)/));
@@ -1106,35 +1190,40 @@
     return '';
   }
 
-  function scanDomVideos() {
-    if (!document.documentElement || !['douyin', 'tiktok', 'xhs'].includes(site)) return;
-    try {
-      document.querySelectorAll('video').forEach(video => {
-        const src = video.currentSrc || video.src || '';
-        const id = ['douyin', 'tiktok', 'xhs'].includes(site) ? (extractIdFromElement(video) || detailIdFromScope(currentScope)) : '';
-        if (id) {
-          const old = [...catalog.values()].find(item => item.id === id);
-          if (old) rememberItem(old, currentScope, !video.paused ? 'detail' : old.source);
-          if (site === 'tiktok' && old && old.videos.length) return;
-        }
-        if (!/^https:\/\//i.test(src) || !Core.isAllowedMediaUrl(src, site)) return;
-        // 短视频信息流里无 ID 的预创建 video 不属于当前作品，纳入缓存会造成批量重复或下错视频。
-        if (['douyin', 'tiktok', 'xhs'].includes(site) && !id) return;
-        rememberItem({
-          id: id || 'dom-' + simpleHash(src),
-          title: document.title,
-          thumb: Core.isAllowedMediaUrl(video.poster, site) ? video.poster : '',
-          videos: [{ url: src, label: !video.paused ? '当前播放' : '页面视频', width: site === 'tiktok' ? video.videoWidth : 0, height: site === 'tiktok' ? video.videoHeight : 0 }],
-          audios: []
-        }, currentScope, !video.paused ? 'detail' : 'feed');
-      });
-    } catch (_) { stats.errors++; }
+  function scanDomVideo(video) {
+    const detailId = detailIdFromScope(currentScope);
+    const src = video.currentSrc || video.src || '';
+    const inNote = site === 'xhs' && detailId && video.closest?.('#noteContainer,.note-detail-mask');
+    if (inNote && !currentNoteMedia(video, src, detailId)) return;
+    const playerId = inNote ? detailId : extractIdFromElement(video);
+    if (detailId && playerId && playerId !== detailId) return;
+    const rect = video.getBoundingClientRect?.();
+    const visible = !rect || (rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth);
+    const playing = visible && !video.paused && !video.ended;
+    // 路由 ID 只可用于明确的当前播放器。匿名预加载元素不能借用详情 ID。
+    const id = playerId || (playing && detailId && src.split(/[/?&#=]/).includes(detailId) ? detailId : '');
+    if (!id) return;
+    const old = catalog.get(site + ':id:' + id);
+    if (old?.mediaType === 'image') return;
+    if (old?.videos.length) {
+      if (playing || old.scope !== currentScope) rememberItem(old, currentScope, playing ? 'detail' : 'feed');
+      if (site === 'tiktok' || old.videos.some(v => v.width || v.height || v.bitrate)) return;
+    }
+    if (!Core.isAllowedMediaUrl(src, site)) return;
+    rememberItem({
+      id,
+      title: document.title,
+      thumb: Core.isAllowedMediaUrl(video.poster, site) ? video.poster : '',
+      videos: [{ url: src, label: playing ? '当前播放' : '页面视频', width: site === 'tiktok' ? video.videoWidth : 0, height: site === 'tiktok' ? video.videoHeight : 0 }],
+      audios: []
+    }, currentScope, playing ? 'detail' : 'feed');
   }
 
-  function simpleHash(text) {
-    let hash = 2166136261;
-    for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
-    return (hash >>> 0).toString(36);
+  function scanDomVideos() {
+    if (!document.documentElement || !['douyin', 'tiktok', 'xhs'].includes(site)) return;
+    for (const video of document.querySelectorAll('video')) {
+      try { scanDomVideo(video); } catch (_) { stats.errors++; }
+    }
   }
 
   function jsonFromScript(id) {
@@ -1156,26 +1245,16 @@
         for (const id of ['RENDER_DATA', '__NEXT_DATA__']) rememberMany(collectDouyin(jsonFromScript(id)), currentScope, source);
         scanDomVideos();
       } else if (site === 'x') publish();
-      else if (site === 'tiktok') {
-        const source = detailIdFromScope(currentScope) ? 'detail' : 'feed';
-        rememberMany(collectTikTok(window.__UNIVERSAL_DATA_FOR_REHYDRATION__), currentScope, source);
-        rememberMany(collectTikTok(window.SIGI_STATE), currentScope, source);
-        for (const id of ['__UNIVERSAL_DATA_FOR_REHYDRATION__', 'SIGI_STATE', '__NEXT_DATA__']) {
-          rememberMany(collectTikTok(jsonFromScript(id)), currentScope, source);
-        }
-        scanDomVideos();
-      } else if (site === 'xhs') {
+      else if (site === 'xhs') {
         scanXhsPageData();
         scanDomVideos();
-      } else if (site === 'youtube') extractYouTube();
+      }
       queuePublish();
     } catch (_) { stats.errors++; }
   }
 
   function rescanCurrentPage() {
-    if (site === 'douyin' || site === 'tiktok' || site === 'xhs') {
-      if (site === 'tiktok' && currentScope === bootScope && !currentItems().length) scanInitialData();
-      if (site === 'xhs' && currentScope === bootScope && !currentItems().length) scanInitialData();
+    if (site === 'douyin' || site === 'xhs') {
       if (site === 'xhs') scanXhsPageData();
       scanDomVideos();
       queuePublish();
@@ -1194,8 +1273,9 @@
       scopeStartedAt = typeof performance !== 'undefined' && performance.now ? performance.now() : 0;
     }
     publish();
-    setTimeout(rescanCurrentPage, 150);
-    setTimeout(rescanCurrentPage, 800);
+    for (const delay of [150, 800]) {
+      setTimeout(() => { if (location.href === now) rescanCurrentPage(); }, delay);
+    }
   }
 
   // TikTok is not declared in the MAIN content-script matches. The background executes
@@ -1221,22 +1301,33 @@
     }
   });
 
-  document.addEventListener('playing', event => {
-    if (event.target && event.target.tagName === 'VIDEO') scanDomVideos();
-  }, true);
+  // 只解析发生变化的媒体，避免常驻轮询整个视频和图文列表。
+  let detailTimer;
+  function onMediaReady(event) {
+    const media = event.target;
+    if (!media) return;
+    if (media.tagName === 'VIDEO') {
+      try { scanDomVideo(media); } catch (_) { stats.errors++; }
+    } else if (media.tagName !== 'IMG' || !media.closest?.('#noteContainer,.note-detail-mask')) return;
+    if (site !== 'xhs' || !detailIdFromScope(currentScope)) return;
+    const scope = currentScope;
+    clearTimeout(detailTimer);
+    detailTimer = setTimeout(() => {
+      if (scope !== currentScope) return;
+      const item = catalog.get(site + ':id:' + detailIdFromScope(scope));
+      if (item?.imagesComplete || item?.videos.some(v => v.width || v.height || v.bitrate)) return;
+      scanXhsPageData();
+    }, 150);
+  }
+  if (site === 'douyin' || site === 'xhs') {
+    document.addEventListener('playing', onMediaReady, true);
+    document.addEventListener('loadedmetadata', onMediaReady, true);
+    if (site === 'xhs') document.addEventListener('load', onMediaReady, true);
+  }
 
   const scanBootData = () => { if (currentScope === bootScope) scanInitialData(); };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scanBootData, { once: true });
   else scanBootData();
   setTimeout(scanBootData, 800);
   setTimeout(scanBootData, 2500);
-  setInterval(() => {
-    onNavigation();
-    if ((site === 'douyin' && /^(?:douyin:(?:home|recommend|follow|friend|jingxuan|user))/.test(currentScope)) ||
-        (site === 'tiktok' && /^(?:tiktok:(?:home|following|friends|explore|user|video))/.test(currentScope)) ||
-        (site === 'xhs' && /^(?:xhs:(?:home|search|user|detail))/.test(currentScope))) {
-      if (site === 'xhs') scanXhsPageData();
-      scanDomVideos();
-    }
-  }, 2000);
 })();

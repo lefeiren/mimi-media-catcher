@@ -8,25 +8,164 @@
   const RESCAN = '__mimi_rescan_v2__';
   const site = Core.siteFromHost(location.hostname);
   if (!site) return;
-
   let cached = { site, siteName: '', pageUrl: location.href, route: '', items: [], ver: Core.VERSION, stats: {} };
   let floatOn = true;
+  let controlsReady = false, settingsReady = false;
   let scanTimer = 0;
+  const pendingMedia = new Set(), unmatchedImages = new Set();
+  let mediaIndex = indexMedia(cached);
   const overlayByMedia = new WeakMap();
   const mediaByOverlay = new WeakMap();
   let tiktokMedia = null;
   let tiktokWrap = null;
   let tiktokCapture = null;
 
+  let youtubeMenu;
+  if (site === 'youtube') { startYouTube(); return; }
+
+  function startYouTube() {
+    const YT = globalThis.MimiYouTube;
+    const currentId = () => YT.videoId(location.href);
+    let current = '', wrap, active, notice;
+    let status = '';
+    function attach() {
+      const id = currentId();
+      const player = id && document.querySelector(location.pathname.startsWith('/shorts/')
+        ? 'ytd-reel-video-renderer[is-active] .html5-video-player, #shorts-player'
+        : '#movie_player, .html5-video-player');
+      const media = player && player.querySelector('video');
+      if (current !== id || !floatOn || !media || player.classList.contains('ad-showing') ||
+          !wrap?.isConnected || mediaByOverlay.get(wrap) !== media) {
+        wrap?.remove();
+        wrap = null;
+        current = id;
+        if (!media || !floatOn || player?.classList.contains('ad-showing')) return;
+        addOverlay(media);
+        wrap = overlayByMedia.get(media);
+      }
+    }
+    function report(text) {
+      if (text === status) return;
+      status = text;
+      if (notice) {
+        notice.textContent = text;
+        if (text.startsWith('正在保存')) notice.nextElementSibling?.remove();
+      }
+    }
+    function showProgress(task) {
+      const box = document.createElement('div');
+      Object.assign(box.style, {
+        position: 'fixed', right: '18px', bottom: '24px', color: '#fff', background: '#1b1924',
+        padding: '12px 16px', borderRadius: '12px', zIndex: '2147483647', boxShadow: '0 4px 16px #1115',
+        font: '14px/20px -apple-system,BlinkMacSystemFont,sans-serif', maxWidth: '360px'
+      });
+      notice = document.createElement('span');
+      const cancel = menuRow('取消', () => task.abort(), '#ffc4db');
+      Object.assign(cancel.style, { display: 'inline-block', width: 'auto', margin: '0 0 0 8px', padding: '2px 6px' });
+      box.append(notice, cancel);
+      (document.fullscreenElement || document.documentElement).appendChild(box);
+      return { box, cancel };
+    }
+    async function save(item, itag) {
+      if (active) return '本页已有下载任务';
+      if (!item.id || item.id !== currentId()) return '视频已切换，请重新识别。';
+      const task = new AbortController();
+      active = task;
+      const { box, cancel } = showProgress(task);
+      status = '';
+      closeMenus();
+      report('正在准备下载，请保留此标签页…');
+      try {
+        const res = await chrome.runtime.sendMessage({
+          type: 'youtube_prepare', id: item.id, itag, loaded: !!globalThis.MimiSaveYouTube
+        });
+        if (!res?.ok) throw new Error(res?.error || '准备失败，请刷新页面。');
+        if (item.id !== currentId()) throw new Error('视频已切换，请重新识别。');
+        const hint = await globalThis.MimiSaveYouTube(res.job, task.signal, report);
+        report(hint || 'MP4 已交给 Chrome 保存 ✓');
+      } catch (error) {
+        report(task.signal.aborted ? '已取消下载' : String(error.message || '下载失败，请刷新后再试。'));
+      } finally {
+        cancel.remove();
+        notice = null;
+        active = null;
+        setTimeout(() => box.remove(), 6500);
+      }
+      return status;
+    }
+    async function identify() {
+      const id = currentId();
+      if (!id) throw new Error('请打开 YouTube 视频播放页或 Shorts。');
+      const result = await chrome.runtime.sendMessage({ type: 'youtube_info', id });
+      if (!result?.ok) throw new Error(result?.error || '请刷新页面后重试。');
+      if (result.item.id !== currentId()) throw new Error('视频已切换，请重新识别。');
+      return result.item;
+    }
+    youtubeMenu = async (menu) => {
+      menu.textContent = '正在识别当前视频…';
+      menu.style.font = '13px/20px -apple-system,BlinkMacSystemFont,sans-serif';
+      try {
+        const item = await identify();
+        if (!menu.isConnected) return;
+        const title = document.createElement('div');
+        title.style.cssText = 'padding:5px 8px 7px;color:#bbb;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+        title.textContent = item.title;
+        menu.replaceChildren(title);
+        if (active) menu.appendChild(menuRow('正在下载 · 取消任务', () => active?.abort(), '#ffc4db'));
+        else for (const option of item.videos) {
+          menu.appendChild(menuRow('🎬 ' + option.label + ' · 含声音  ↓', () => save(item, option.itag)));
+        }
+        menu.appendChild(menuRow('🖼 下载封面  ↓', async row => {
+          if (currentId() !== item.id) return;
+          const result = await download(item.thumb, Core.sanitizeFilename(item.title) + '_cover.jpg', 'image');
+          row.textContent = result?.ok ? '已开始下载 ✓' : '下载失败';
+        }, '#ffd39b'));
+      } catch (e) { menu.textContent = e.message; }
+    };
+    chrome.runtime.onMessage.addListener((message, sender, reply) => {
+      if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL(''))) return;
+      if (message.type === 'youtube_save') {
+        if (active || !message.id || message.id !== currentId()) {
+          reply({ ok: false, error: active ? '已有任务，请查看页面进度' : '视频已切换，请重新识别。' });
+        } else {
+          save({ id: message.id }, message.itag);
+          reply({ ok: true });
+        }
+        return;
+      }
+      if (message.type === 'rescan') { attach(); reply({ ok: true }); return; }
+      if (message.type !== 'get_items') return;
+      const base = { site, siteName: 'YouTube', ver: Core.VERSION, pageUrl: location.href };
+      identify().then(item => reply({ ...base, items: [item], activeItemId: item.id }))
+        .catch(e => reply({ ...base, items: [], error: e.message }));
+      return true;
+    });
+    chrome.storage.local.get({ mimi_float: true }, result => { floatOn = !!result.mimi_float; attach(); });
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local' || !changes.mimi_float) return;
+      floatOn = !!changes.mimi_float.newValue;
+      attach();
+    });
+    for (const event of ['yt-navigate-finish', 'yt-page-data-updated', 'playing', 'loadedmetadata']) {
+      document.addEventListener(event, attach, true);
+    }
+    document.addEventListener('pointerover', e => {
+      if (e.target.tagName === 'VIDEO' || (!wrap?.isConnected && e.target.closest?.('.html5-video-player'))) attach();
+    }, { passive: true });
+    document.addEventListener('click', e => {
+      if (wrap && !wrap.contains(e.target)) wrap.querySelector('.mimi-dl-v2-menu')?.remove();
+    }, true);
+  }
+
   function safeItem(raw) {
     if (!raw || typeof raw !== 'object') return null;
-    const videos = Core.pickThreeQualities(raw.videos || []).filter(v => Core.isAllowedMediaUrl(v.url, site));
+    const videos = Core.pickThreeQualities(Array.isArray(raw.videos) ? raw.videos.slice(0, 24) : [], site);
     const seenImages = new Set();
-    const images = (raw.images || []).filter(image => {
+    const images = (Array.isArray(raw.images) ? raw.images : []).slice(0, Core.MAX_IMAGES).filter(image => {
       if (!image || !Core.isAllowedMediaUrl(image.url, site) || seenImages.has(image.url)) return false;
       seenImages.add(image.url);
       return true;
-    }).slice(0, 50).map((image, index) => ({
+    }).map((image, index) => ({
       url: image.url,
       width: Number(image.width) || 0,
       height: Number(image.height) || 0,
@@ -39,7 +178,7 @@
         const match = site === 'tiktok'
           ? page.pathname.match(/^\/@[^/]+\/(?:video|photo)\/(\d+)\/?$/)
           : page.pathname.match(/^\/(?:explore|discovery\/item)\/([\w-]+)\/?$/);
-        if (Core.siteFromHost(page.hostname) === site && match && match[1] === String(raw.id || '')) pageUrl = page.href;
+        if (page.protocol === 'https:' && !page.port && !page.username && !page.password && Core.siteFromHost(page.hostname) === site && match && match[1] === String(raw.id || '')) pageUrl = page.href;
       } catch (_) {}
     }
     if (!videos.length && !images.length && !pageUrl) return null;
@@ -51,9 +190,12 @@
       title: String(raw.title || '未命名作品').replace(/\s+/g, ' ').slice(0, 120),
       author: String(raw.author || '').replace(/\s+/g, ' ').slice(0, 80),
       thumb: Core.isAllowedMediaUrl(raw.thumb, site) ? raw.thumb : '',
-      videos,
+      videos: raw.mediaType === 'image' ? [] : videos,
       images,
-      audios: (raw.audios || []).filter(a => a && Core.isAllowedMediaUrl(a.url, site)).slice(0, 3).map(a => ({ url: a.url, label: String(a.label || '音频').slice(0, 40) })),
+      imageCount: Number.isSafeInteger(raw.imageCount) && raw.imageCount > 0 ? raw.imageCount : undefined,
+      imagesComplete: raw.imagesComplete === true && raw.imageCount === images.length && images.length > 0,
+      mediaType: ['image', 'video'].includes(raw.mediaType) ? raw.mediaType : undefined,
+      audios: (Array.isArray(raw.audios) ? raw.audios : []).filter(a => a && Core.isAllowedMediaUrl(a.url, site)).slice(0, 3).map(a => ({ url: a.url, label: String(a.label || '音频').slice(0, 40) })),
       pageUrl,
       source: raw.source === 'detail' ? 'detail' : 'feed'
     };
@@ -63,16 +205,17 @@
     if (!raw || raw.site !== site || !Array.isArray(raw.items)) return null;
     try {
       const page = new URL(raw.pageUrl);
-      if (Core.siteFromHost(page.hostname) !== site) return null;
+      if (page.href !== location.href || page.protocol !== 'https:' || Core.siteFromHost(page.hostname) !== site) return null;
     } catch (_) { return null; }
     return {
       site,
       siteName: String(raw.siteName || '').slice(0, 20),
-      pageUrl: String(raw.pageUrl || location.href).slice(0, 1000),
+      pageUrl: location.href,
       route: String(raw.route || '').slice(0, 40),
-      items: raw.items.slice(0, 250).map(safeItem).filter(Boolean),
+      items: raw.items.slice(0, 600).map(safeItem).filter(Boolean),
       ver: String(raw.ver || '').slice(0, 20),
-      stats: raw.stats && typeof raw.stats === 'object' ? raw.stats : {}
+      stats: { api: Number(raw.stats?.api) || 0, cached: Number(raw.stats?.cached) || 0,
+        videos: Number(raw.stats?.videos) || 0, errors: Number(raw.stats?.errors) || 0 }
     };
   }
 
@@ -82,6 +225,8 @@
     // 误拿列表第一条笔记的链接，导致数据已抓到但浮动菜单无法匹配。
     if (site === 'xhs' && element.closest && element.closest('#noteContainer,.note-detail-mask')) {
       const current = location.pathname.match(/\/(?:explore|discovery\/item)\/([\w-]+)/);
+      const own = element.closest('[data-note-id]')?.getAttribute('data-note-id');
+      if (own && current && own !== current[1]) return own;
       if (current) return current[1];
     }
     let node = element;
@@ -100,11 +245,13 @@
         ? href.match(/\/(?:explore|discovery\/item)\/([\w-]+)/)
         : href.match(/\/(?:video|photo|note)\/(\d+)/);
       if (ownMatch) return ownMatch[1];
-      if (site === 'tiktok' && (node === document.body || node === document.documentElement)) break;
+      if (node === document.body || node === document.documentElement) break;
       // 图片只接受自身/祖先的作品标识，避免从大容器里的其他作品链接误配到头像或广告图。
-      const link = element.tagName !== 'IMG' && node.querySelector && node.querySelector(site === 'xhs'
+      if (depth > 5 || element.tagName === 'IMG' || !node.querySelectorAll) continue;
+      const links = node.querySelectorAll(site === 'xhs'
         ? 'a[href*="/explore/"],a[href*="/discovery/item/"]'
         : 'a[href*="/video/"],a[href*="/photo/"],a[href*="/note/"]');
+      const link = links.length === 1 && links[0];
       const match = link && (site === 'xhs'
         ? (link.getAttribute('href') || '').match(/\/(?:explore|discovery\/item)\/([\w-]+)/)
         : (link.getAttribute('href') || '').match(/\/(?:video|photo|note)\/(\d+)/));
@@ -134,107 +281,98 @@
     return { article, tweetIds, videoIndex: Math.max(0, videos.indexOf(video)) };
   }
 
-  function sameMediaImage(a, b) {
-    if (!a || !b) return false;
+  function addressKeys(raw) {
+    if (!raw || !/^https?:/i.test(raw)) return [];
     try {
-      const normalize = raw => new URL(raw).pathname.replace(/![^/]*$/i, '').replace(/\.[a-z0-9]+$/i, '');
-      const left = normalize(a);
-      const right = normalize(b);
-      if (left === right) return true;
-      const leftFile = left.split('/').filter(Boolean).pop() || '';
-      const rightFile = right.split('/').filter(Boolean).pop() || '';
-      if (leftFile.length > 12 && leftFile === rightFile) return true;
-      const leftTail = left.split('/').filter(Boolean).slice(-2).join('/');
-      const rightTail = right.split('/').filter(Boolean).slice(-2).join('/');
-      return leftTail.length > 12 && leftTail === rightTail;
-    } catch (_) { return false; }
+      const path = new URL(raw).pathname.replace(/![^/]*$/, '').replace(/\.[a-z0-9]+$/i, '');
+      const parts = path.split('/').filter(Boolean);
+      return [path, parts.slice(-2).join('/'), parts.at(-1)].filter((key, i) => key && (!i || key.length > 12));
+    } catch (_) { return []; }
   }
 
-  function textMatchesArticle(item, article) {
-    const title = String(item.title || '').replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim().slice(0, 48);
-    const text = String(article && article.innerText || '').replace(/\s+/g, ' ');
-    return title.length >= 8 && text.includes(title);
-  }
-
-  function itemForMedia(media) {
-    const items = (cached.items || []).filter(item => (item.videos && item.videos.length) || (item.images && item.images.length));
-    if (site === 'x') {
-      if (media.tagName !== 'VIDEO') return null;
-      const context = xContext(media);
-      if (!context) return null;
-      const posterMatch = items.find(item => sameMediaImage(media.poster, item.thumb));
-      if (posterMatch) return posterMatch;
-      const matches = items.filter(item => context.tweetIds.includes(item.tweetId)).sort((a, b) => a.mediaIndex - b.mediaIndex);
-      if (!matches.length) {
-        const textMatch = items.find(item => textMatchesArticle(item, context.article));
-        if (textMatch) return textMatch;
+  // Normalize once per snapshot, not once for every (DOM image, media) pair.
+  // An ambiguous filename/path must never select the first of several posts.
+  function indexMedia(snapshot) {
+    const ids = new Map(), paths = new Map();
+    for (const item of snapshot.items) {
+      if (!item.videos.length && !item.images.length) continue;
+      if (item.id) ids.set(item.id, item);
+      for (const url of [item.thumb, ...item.images.map(i => i.url), ...item.videos.map(v => v.url)]) {
+        for (const key of addressKeys(url)) {
+          paths.set(key, !paths.has(key) || paths.get(key) === item ? item : null);
+        }
       }
-      return matches[context.videoIndex] || matches[0] || null;
     }
-    if (site === 'douyin' || site === 'tiktok' || site === 'xhs') {
-      if (site === 'tiktok') {
-        const currentId = extractShortVideoId(media);
-        if (currentId) return items.find(item => item.id === currentId) || null;
-      }
-      const mediaUrl = media.currentSrc || media.src || '';
-      if (mediaUrl) {
-        const direct = items.find(item =>
-          (item.videos || []).some(option => sameMediaImage(mediaUrl, option.url)) ||
-          (item.images || []).some(option => sameMediaImage(mediaUrl, option.url)) ||
-          sameMediaImage(mediaUrl, item.thumb)
-        );
-        if (direct) return direct;
-      }
-      const id = extractShortVideoId(media);
-      if (id) {
-        const exact = items.find(item => item.id === id);
-        if (exact) return exact;
-      }
-      const poster = media.poster || media.currentSrc || media.src || '';
-      if (poster) {
-        const target = poster.split('?')[0].split('/').pop();
-        const match = items.find(item => item.thumb && item.thumb.split('?')[0].endsWith(target));
-        if (match) return match;
-      }
+    return { ids, paths };
+  }
+
+  function byAddress(raw) {
+    for (const key of addressKeys(raw)) {
+      if (mediaIndex.paths.has(key)) return mediaIndex.paths.get(key);
     }
     return null;
   }
 
-  function activeMedia() {
-    if (site === 'tiktok') {
-      return [...document.querySelectorAll('video,img')].slice(0, 200)
-        .filter(media => {
-          const item = itemForMedia(media);
-          return media.tagName === 'VIDEO' || (item && item.images.some(image => sameMediaImage(media.currentSrc || media.src, image.url)));
-        })
-        .map(media => {
-          const r = media.getBoundingClientRect();
-          const area = Math.max(0, Math.min(innerWidth, r.right) - Math.max(0, r.left)) * Math.max(0, Math.min(innerHeight, r.bottom) - Math.max(0, r.top));
-          return { media, area, score: area + (media.tagName === 'VIDEO' && !media.paused ? 1e12 : 0) };
-        })
-        .filter(entry => entry.area > 10000).sort((a, b) => b.score - a.score)[0]?.media || null;
-    }
-    const selector = site === 'x' ? 'video' : 'video, img';
-    const candidates = [...document.querySelectorAll(selector)]
-      .map(media => {
-        const item = itemForMedia(media);
-        if (!item) return { media, score: 0 };
-        const rect = media.getBoundingClientRect();
-        const visibleWidth = Math.max(0, Math.min(innerWidth, rect.right) - Math.max(0, rect.left));
-        const visibleHeight = Math.max(0, Math.min(innerHeight, rect.bottom) - Math.max(0, rect.top));
-        if (site === 'x' && visibleWidth * visibleHeight <= 10000) return { media, score: 0 };
-        const playing = media.tagName === 'VIDEO' && !media.paused && !media.ended && media.readyState >= 2 ? 1 : 0;
-        return { media, score: playing * 1e12 + visibleWidth * visibleHeight };
-      })
-      .filter(entry => entry.score > 10000)
-      .sort((a, b) => b.score - a.score);
-    return candidates[0] && candidates[0].media;
+  function sameMediaImage(left, right) {
+    const keys = addressKeys(left);
+    return addressKeys(right).some(k => keys.includes(k));
   }
 
-  function activeItemId() {
-    const media = activeMedia();
-    const item = media && itemForMedia(media);
-    return item ? item.id : '';
+  function itemForMedia(media) {
+    if (!media || cached.pageUrl !== location.href) return null;
+    if (site === 'x') {
+      if (media.tagName !== 'VIDEO') return null;
+      const context = xContext(media);
+      if (!context) return null;
+      const { tweetIds, videoIndex } = context;
+      const poster = byAddress(media.poster);
+      if (poster && (!tweetIds.length || tweetIds.includes(poster.tweetId))) return poster;
+      const matches = cached.items.filter(item => tweetIds.includes(item.tweetId) && item.videos.length);
+      if (!matches.length || matches.some(item => item.tweetId !== matches[0].tweetId)) return null;
+      // A tweet's mediaIndex includes stills, while DOM videoIndex counts videos only.
+      return matches.sort((a, b) => a.mediaIndex - b.mediaIndex)[videoIndex] || null;
+    }
+    const url = media.currentSrc || media.src;
+    if (media.tagName === 'IMG') {
+      const match = byAddress(url);
+      if (!match?.images.length) return null;
+      const id = extractShortVideoId(media);
+      if (id && match.id !== id) return null;
+      return match.images.some(im => sameMediaImage(url, im.url)) ? match : null;
+    }
+    const id = extractShortVideoId(media);
+    if (id) return mediaIndex.ids.get(id) || null;
+    return byAddress(url) || byAddress(media.poster);
+  }
+
+  function activeMedia() {
+    let best = null, score = 0;
+    for (const media of document.querySelectorAll(site === 'x' ? 'video' : 'video, img')) {
+      const r = media.getBoundingClientRect();
+      const w = Math.max(0, Math.min(innerWidth, r.right) - Math.max(0, r.left));
+      const h = Math.max(0, Math.min(innerHeight, r.bottom) - Math.max(0, r.top));
+      const area = w * h;
+      if (!(area > 10000)) continue;
+      const playing = media.tagName === 'VIDEO' && !media.paused && !media.ended && media.readyState >= 2;
+      const rank = area + (playing ? 1e12 : 0);
+      if (rank <= score) continue;
+      // A known but not-yet-loaded player must not be replaced with a stale one.
+      const item = itemForMedia(media);
+      const id = item?.id || (site !== 'x' && media.tagName === 'VIDEO' && extractShortVideoId(media));
+      if (!id && !(media.tagName === 'VIDEO' && (site === 'tiktok' || playing))) continue;
+      score = rank;
+      best = { media, id: id || '' };
+    }
+    return best;
+  }
+
+  function currentSnapshot(active = activeMedia()) {
+    if (cached.pageUrl !== location.href) {
+      return { site, siteName: cached.siteName, pageUrl: location.href, ver: Core.VERSION, items: [] };
+    }
+    const media = active?.media;
+    const poster = media && (media.poster || media.currentSrc || media.src);
+    return { ...cached, activeItemId: active?.id || '', playingPoster: poster && Core.isAllowedMediaUrl(poster, site) ? poster : '' };
   }
 
   function closeMenus(except) {
@@ -268,22 +406,20 @@
   }
 
   function imageFilename(item, image, index) {
-    const stem = (item.author ? item.author + '_' : '') + item.title + '_image_' + String(index + 1).padStart(2, '0');
+    const stem = Core.sanitizeFilename((item.author ? item.author + '_' : '') + item.title).slice(0, 65) +
+      '_image_' + String(index + 1).padStart(2, '0');
     return Core.sanitizeFilename(stem) + Core.mediaExtension(image.url, 'image');
   }
 
   async function downloadAllImages(item, row) {
     const old = row.textContent;
-    let succeeded = 0;
-    row.disabled = true;
-    for (let index = 0; index < item.images.length; index++) {
-      row.textContent = '正在下载 ' + (index + 1) + ' / ' + item.images.length + '…';
-      const image = item.images[index];
-      const result = await download(image.url, imageFilename(item, image, index), 'image').catch(() => null);
-      if (result && result.ok) succeeded++;
-    }
-    row.textContent = succeeded === item.images.length ? '全部图片已开始下载 ✓' : '已开始 ' + succeeded + ' / ' + item.images.length;
-    setTimeout(() => { row.disabled = false; row.textContent = old; }, 1600);
+    const items = item.images.map((image, index) => ({
+      site, id: item.id, kind: 'image', url: image.url, filename: imageFilename(item, image, index)
+    }));
+    row.textContent = '正在提交图集…';
+    const result = await chrome.runtime.sendMessage({ type: 'download_gallery', site, items });
+    row.textContent = result?.ok ? '已提交，可在扩展中查看进度' : result?.error || '未能提交图集';
+    setTimeout(() => { row.textContent = old; }, 2200);
   }
 
   function showMenu(media, wrap) {
@@ -296,6 +432,11 @@
       boxShadow: '0 8px 28px rgba(0,0,0,.45)', boxSizing: 'border-box', maxHeight: '70vh', overflowY: 'auto'
     });
     Object.assign(menu.style, site === 'xhs' ? { left: '0' } : { right: '0' });
+    if (site === 'youtube') {
+      wrap.appendChild(menu);
+      youtubeMenu(menu);
+      return;
+    }
     const item = itemForMedia(media);
     if (!item) {
       const waiting = document.createElement('div');
@@ -303,16 +444,35 @@
       waiting.style.cssText = 'padding:10px;color:#bbb;font-size:13px;';
       menu.appendChild(waiting);
       if (site !== 'tiktok') {
+        setTimeout(() => {
+          if (waiting.isConnected) waiting.textContent = '还没识别到当前作品，请播放几秒后重新打开菜单。';
+        }, 4500);
         try { window.postMessage({ [RESCAN]: true }, location.origin); } catch (_) {}
       }
     } else {
+      const openingUrl = location.href;
+      function action(label, fn, accent) {
+        return menuRow(label, async row => {
+          const latest = itemForMedia(media);
+          if (!media.isConnected || !menu.isConnected || location.href !== openingUrl ||
+              !latest || latest.id !== item.id || latest !== item) {
+            row.textContent = '作品或画质已变化，请重新打开菜单';
+            return;
+          }
+          if (row.disabled) return;
+          row.disabled = true;
+          try { await fn(row); }
+          catch (_) { row.textContent = '未能开始下载，请刷新后重试'; }
+          finally { row.disabled = false; }
+        }, accent);
+      }
       const title = document.createElement('div');
       title.textContent = item.title || '未命名作品';
       title.style.cssText = 'padding:5px 8px 7px;color:#bbb;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-bottom:1px solid rgba(255,255,255,.1);margin-bottom:4px;';
       menu.appendChild(title);
       item.videos.slice(0, 3).forEach(videoOption => {
         const filename = Core.sanitizeFilename((item.author ? item.author + '_' : '') + item.title + '_' + videoOption.label) + '.mp4';
-        menu.appendChild(menuRow('🎬 ' + videoOption.label + '  ↓', async row => {
+        menu.appendChild(action('🎬 ' + videoOption.label + '  ↓', async row => {
           const old = row.textContent;
           row.textContent = '正在开始下载…';
           const result = await download(videoOption.url, filename, 'video').catch(() => null);
@@ -320,11 +480,18 @@
           setTimeout(() => { row.textContent = old; }, 1400);
         }));
       });
+      if (item.images.length && !item.imagesComplete) {
+        const hint = document.createElement('div');
+        hint.style.cssText = 'font-size:12px;color:#ffd39b;padding:6px 8px;';
+        hint.textContent = item.imageCount ? '已识别 ' + item.images.length + ' / ' + item.imageCount + ' 张' : '图片总数待确认';
+        menu.appendChild(hint);
+      }
       if (item.images.length > 1) {
-        menu.appendChild(menuRow('🖼 一键下载全部图片 (' + item.images.length + ')', row => downloadAllImages(item, row), '#ffd39b'));
+        const label = item.imagesComplete ? '一键下载全部图片' : '下载已识别图片';
+        menu.appendChild(action('🖼 ' + label + ' (' + item.images.length + ')', row => downloadAllImages(item, row), '#ffd39b'));
       }
       item.images.forEach((image, index) => {
-        menu.appendChild(menuRow('🖼 下载图片 ' + (index + 1) + ' / ' + item.images.length + '  ↓', async row => {
+        menu.appendChild(action('🖼 下载图片 ' + (index + 1) + ' / ' + item.images.length + '  ↓', async row => {
           const old = row.textContent;
           row.textContent = '正在开始下载…';
           const result = await download(image.url, imageFilename(item, image, index), 'image').catch(() => null);
@@ -334,13 +501,13 @@
       });
       item.audios.slice(0, 1).forEach(audio => {
         const filename = Core.sanitizeFilename((item.author ? item.author + '_' : '') + item.title + '_audio') + Core.mediaExtension(audio.url, 'audio');
-        menu.appendChild(menuRow('🔊 下载音频  ↓', row => download(audio.url, filename, 'audio').then(result => {
+        menu.appendChild(action('🔊 下载音频  ↓', row => download(audio.url, filename, 'audio').then(result => {
           row.textContent = result && result.ok ? '已开始下载 ✓' : '下载失败';
         }), '#a9d7ff'));
       });
       if (item.thumb && !item.images.length) {
         const filename = Core.sanitizeFilename((item.author ? item.author + '_' : '') + item.title + '_cover') + Core.mediaExtension(item.thumb, 'image');
-        menu.appendChild(menuRow('🖼 下载封面  ↓', row => download(item.thumb, filename, 'image').then(result => {
+        menu.appendChild(action('🖼 下载封面  ↓', row => download(item.thumb, filename, 'image').then(result => {
           row.textContent = result && result.ok ? '已开始下载 ✓' : '下载失败';
         }), '#ffd39b'));
       }
@@ -349,28 +516,52 @@
   }
 
   function overlayHost(media) {
+    if (site === 'youtube') return media.closest('.html5-video-player, #movie_player, #shorts-player');
     if (site === 'x') return media.closest('[data-testid="videoPlayer"]') || media.parentElement;
     return media.parentElement;
   }
 
   function addOverlay(media) {
-    if (media.tagName === 'IMG' && !itemForMedia(media)) return;
     const existing = overlayByMedia.get(media);
-    if (existing && existing.isConnected) return;
+    if (existing?.isConnected && media.tagName !== 'IMG') return;
     const rect = media.getBoundingClientRect();
-    if (rect.width < 120 || rect.height < 90) return;
+    const large = rect.width >= 120 && rect.height >= 90;
+    if (media.tagName === 'IMG') {
+      if (!large || !itemForMedia(media)) {
+        existing?.remove();
+        if (large && site !== 'tiktok') {
+          unmatchedImages.add(media);
+          if (unmatchedImages.size > 300) unmatchedImages.delete(unmatchedImages.values().next().value);
+        } else unmatchedImages.delete(media);
+        return;
+      }
+      unmatchedImages.delete(media);
+      if (existing?.isConnected) return;
+    }
+    if (!large) return;
     const hostElement = overlayHost(media);
     if (!hostElement) return;
-    if ([...hostElement.children].some(child => child.classList && child.classList.contains('mimi-dl-v2-wrap'))) return;
-    if (site !== 'tiktok' && getComputedStyle(hostElement).position === 'static') hostElement.style.position = 'relative';
+    const sibling = [...hostElement.children].find(child => mediaByOverlay.has(child));
+    if (sibling) {
+      const previous = mediaByOverlay.get(sibling);
+      if (previous?.isConnected && previous.parentElement === media.parentElement &&
+          previous.getBoundingClientRect().width >= 120) return;
+      sibling.remove();
+    }
+    if (site !== 'youtube' && site !== 'tiktok' && getComputedStyle(hostElement).position === 'static') hostElement.style.position = 'relative';
     const wrap = document.createElement('div');
     wrap.className = 'mimi-dl-v2-wrap';
     Object.assign(wrap.style, { position: 'absolute', top: '10px', zIndex: '2147483646' });
     Object.assign(wrap.style, site === 'xhs' ? { left: '10px' } : { right: '10px' });
     const button = document.createElement('button');
     button.type = 'button';
-    button.title = '下载视频或图片';
-    button.setAttribute('aria-label', '下载视频或图片');
+    button.title = site === 'youtube' ? '下载 YouTube 视频' : '下载视频或图片';
+    button.setAttribute('aria-label', button.title);
+    if (site === 'youtube') {
+      if (location.pathname.startsWith('/shorts/')) wrap.style.top = '56px';
+      wrap.addEventListener('mousedown', event => event.stopPropagation());
+      wrap.addEventListener('click', event => event.stopPropagation());
+    }
     const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     icon.setAttribute('viewBox', '0 0 24 24');
     icon.setAttribute('aria-hidden', 'true');
@@ -424,18 +615,56 @@
     mediaByOverlay.set(wrap, media);
   }
 
-  function scanOverlays() {
-    if (!floatOn || !['x', 'douyin', 'tiktok', 'xhs'].includes(site) || !document.documentElement) return;
-    document.querySelectorAll(site === 'x' ? 'video' : 'video, img').forEach(addOverlay);
+  // Discover once on startup/manual refresh, then handle only changed media.
+  function queueOverlay(media) {
+    if (!floatOn || (media.tagName !== 'VIDEO' && (site === 'x' || media.tagName !== 'IMG'))) return;
+    pendingMedia.add(media);
+    if (!scanTimer) scanTimer = setTimeout(flushOverlays, 90);
+  }
+
+  function flushOverlays() {
+    scanTimer = 0;
+    for (const media of pendingMedia) {
+      if (floatOn && media.isConnected !== false) addOverlay(media);
+      else unmatchedImages.delete(media);
+    }
+    pendingMedia.clear();
   }
 
   function scheduleScan() {
-    if (site === 'tiktok') return;
-    clearTimeout(scanTimer);
-    scanTimer = setTimeout(scanOverlays, 150);
+    if (!floatOn || site === 'tiktok' || !document.documentElement) return;
+    document.querySelectorAll(site === 'x' ? 'video' : 'video, img').forEach(queueOverlay);
+  }
+
+  function onMutations(records) {
+    if (!floatOn) return;
+    const selector = site === 'x' ? 'video' : 'video, img';
+    for (const record of records) {
+      if (record.type === 'attributes') {
+        queueOverlay(record.target);
+        continue;
+      }
+      for (const node of record.addedNodes) {
+        if (node.nodeType !== 1 || node.closest?.('.mimi-dl-v2-wrap')) continue;
+        if (node.matches?.(selector)) queueOverlay(node);
+        else node.querySelectorAll?.(selector).forEach(queueOverlay);
+      }
+      // Some players replace only the overlay, keeping the same video node.
+      for (const node of record.removedNodes) {
+        if (node.nodeType !== 1) continue;
+        if (!node.isConnected) {
+          overlayByMedia.get(node)?.remove();
+          unmatchedImages.delete(node);
+        }
+        const media = mediaByOverlay.get(node);
+        if (media?.isConnected) queueOverlay(media);
+      }
+    }
   }
 
   function clearOverlays() {
+    unmatchedImages.clear();
+    pendingMedia.clear();
     document.querySelectorAll('.mimi-dl-v2-wrap').forEach(node => node.remove());
   }
 
@@ -449,6 +678,7 @@
       const next = safePayload(result.payload);
       if (!next || next.pageUrl !== pageUrl) throw new Error('页面数据不匹配');
       cached = next;
+      mediaIndex = indexMedia(next);
       return next;
     })().finally(() => { tiktokCapture = null; });
     return tiktokCapture;
@@ -504,10 +734,14 @@
   }
 
   function refreshOpenMenus() {
-    document.querySelectorAll('.mimi-dl-v2-wrap').forEach(wrap => {
-      const menu = wrap.querySelector('.mimi-dl-v2-menu');
+    document.querySelectorAll('.mimi-dl-v2-menu').forEach(menu => {
+      const wrap = menu.parentElement;
       const media = mediaByOverlay.get(wrap);
-      if (!menu || !media || !itemForMedia(media)) return;
+      if (!media) return;
+      if (!itemForMedia(media)) {
+        if (menu.querySelector('button')) menu.remove();
+        return;
+      }
       menu.remove();
       showMenu(media, wrap);
     });
@@ -515,7 +749,8 @@
 
   chrome.storage.local.get({ mimi_float: true }, result => {
     floatOn = !!result.mimi_float;
-    if (floatOn) scheduleScan();
+    settingsReady = true;
+    if (floatOn && controlsReady) scheduleScan();
   });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || !changes.mimi_float) return;
@@ -529,37 +764,34 @@
     const next = safePayload(event.data);
     if (!next) return;
     cached = next;
+    mediaIndex = indexMedia(next);
     refreshOpenMenus();
-    scheduleScan();
+    if (site !== 'x') {
+      for (const image of unmatchedImages) {
+        if (image.isConnected === false) unmatchedImages.delete(image);
+        else if (byAddress(image.currentSrc || image.src)) queueOverlay(image);
+      }
+    }
     try {
-      chrome.runtime.sendMessage({
-        type: 'mimi_items', site: next.site, siteName: next.siteName, pageUrl: next.pageUrl,
-        route: next.route, items: next.items, ver: next.ver, stats: next.stats
-      });
+      chrome.runtime.sendMessage({ ...next, type: 'mimi_items' }).catch(() => {});
     } catch (_) {}
   });
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!message || typeof message !== 'object') return;
     if (site === 'tiktok' && (message.type === 'get_items' || message.type === 'rescan')) {
-      captureTikTok().then(next => {
-        const media = activeMedia();
-        if (media) selectTikTokMedia(media);
-        sendResponse(Object.assign({}, next, { activeItemId: media ? extractShortVideoId(media) || itemForMedia(media)?.id || '' : '', playingPoster: media && Core.isAllowedMediaUrl(media.poster || media.currentSrc || media.src, site) ? (media.poster || media.currentSrc || media.src) : '' }));
+      captureTikTok().then(() => {
+        const active = activeMedia();
+        if (active) selectTikTokMedia(active.media);
+        sendResponse(currentSnapshot(active));
       }).catch(error => sendResponse({ site, siteName: 'TikTok', pageUrl: location.href, ver: Core.VERSION, items: [], error: error.message }));
       return true;
     }
     if (message.type === 'get_items') {
-      if (!cached.items.length) {
+      if (!cached.items.length || cached.pageUrl !== location.href) {
         try { window.postMessage({ [RESCAN]: true }, location.origin); } catch (_) {}
       }
-      const media = activeMedia();
-      sendResponse(Object.assign({}, cached, {
-        activeItemId: activeItemId(),
-        playingPoster: media && Core.isAllowedMediaUrl(media.poster || media.currentSrc || media.src, site)
-          ? (media.poster || media.currentSrc || media.src)
-          : ''
-      }));
+      sendResponse(currentSnapshot());
       return true;
     }
     if (message.type === 'rescan') {
@@ -572,12 +804,20 @@
 
   function startObserver() {
     if (!document.documentElement) return;
-    const observer = new MutationObserver(scheduleScan);
-    observer.observe(document.documentElement, { childList: true, subtree: true });
+    const observer = new MutationObserver(onMutations);
+    observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'srcset', 'poster'] });
+    for (const type of ['playing', 'loadedmetadata', 'load']) {
+      document.addEventListener(type, event => queueOverlay(event.target), true);
+    }
+    document.addEventListener('pointerover', event => {
+      const media = event.target.closest?.('video,img,[data-testid="videoPlayer"]');
+      if (media) queueOverlay(media.tagName === 'DIV' ? media.querySelector('video') || media : media);
+    }, { passive: true });
     document.addEventListener('click', event => {
       if (!event.target.closest || !event.target.closest('.mimi-dl-v2-wrap')) closeMenus();
     }, true);
-    scheduleScan();
+    controlsReady = true;
+    if (settingsReady && floatOn) scheduleScan();
   }
 
   if (site === 'tiktok') { startTikTokControls(); return; }

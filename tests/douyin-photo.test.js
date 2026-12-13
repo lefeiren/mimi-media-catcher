@@ -63,3 +63,34 @@ test('parses every image from a Douyin photo post without requiring video data',
   assert.match(payload.items[0].images[1].url, /\/2\.jpeg$/);
   assert.equal(payload.items[0].audios.length, 1);
 });
+
+function clip(id, choices = ['https://v3.douyinvod.com/' + id + '.mp4']) {
+  return { aweme_id: id, author: { sec_uid: 'creator' }, video: { play_addr: { url_list: choices, width: 720, height: 1280 } } };
+}
+
+test('a missing Douyin target never becomes another detail and legal backup URLs remain usable', () => {
+  const first = clip('100000001', ['http://v3.douyinvod.com/old.mp4', 'https://unknown.test/clip.mp4', 'https://v3.douyinvod.com/second.mp4']);
+  for (const path of ['/video/100000002', '/jingxuan?modal_id=100000002']) {
+    assert.equal(runDouyinPage('https://www.douyin.com' + path, [first]).items.length, 0);
+  }
+  const item = runDouyinPage('https://www.douyin.com/video/100000001', [first]).items[0];
+  assert.equal(item.videos[0].url, 'https://v3.douyinvod.com/second.mp4');
+});
+
+test('long Douyin feeds publish the latest 200 and creator pages retain more than 200 items', () => {
+  const entries = Array.from({ length: 250 }, (_, i) => clip(String(100000000 + i)));
+  const feed = runDouyinPage('https://www.douyin.com/jingxuan', entries);
+  assert.equal(feed.items.length, 200);
+  assert.equal(feed.items.at(-1).id, '100000249');
+  assert.equal(runDouyinPage('https://www.douyin.com/user/creator', entries).items.length, 250);
+});
+
+test('structured images over 50 are preserved and the protective bound is explicit', () => {
+  for (const n of [52, 201]) {
+    const images = Array.from({ length: n }, (_, i) => ({ url_list: ['https://p3.douyinpic.com/' + i + '.jpeg'] }));
+    const it = runDouyinPage('https://www.douyin.com/note/100000001', { aweme_id: '100000001', images }).items[0];
+    assert.equal(it.images.length, Math.min(n, 200));
+    assert.equal(it.imageCount, n);
+    assert.equal(it.imagesComplete, n > 200 ? undefined : true);
+  }
+});

@@ -28,6 +28,7 @@ test('both MAIN capture and isolated bridge start before page requests settle', 
 test('manifest has no broad all-sites access or third-party X resolver', () => {
   const hosts = manifest.host_permissions || [];
   assert.equal(hosts.includes('<all_urls>'), false);
+  assert.equal(manifest.permissions.includes('tabs'), false);
   assert.equal(hosts.some(host => /fxtwitter/i.test(host)), false);
 });
 
